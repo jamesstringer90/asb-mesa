@@ -24,6 +24,11 @@ if /I "%ARCH%"=="arm64-x64" (
     exit /b 2
 )
 
+if /I "%ARCH%"=="x64" (
+    if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "CROSS=--cross-file ""%~dp0x86_64-cross.txt"""
+    if /I "%PROCESSOR_ARCHITEW6432%"=="ARM64" set "CROSS=--cross-file ""%~dp0x86_64-cross.txt"""
+)
+
 if not defined BUILD_ARCH set "BUILD_ARCH=%ARCH%"
 set "SCRIPT_DIR=%~dp0"
 set "SYSTEM_RUNTIME_ARG="
