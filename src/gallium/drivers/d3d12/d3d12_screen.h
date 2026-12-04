@@ -159,6 +159,7 @@ struct d3d12_screen {
    uint32_t device_id;
    uint32_t subsys_id;
    uint32_t revision;
+   bool is_software;
    uint64_t driver_version;
    uint64_t memory_device_size_megabytes;
    uint64_t memory_system_size_megabytes;

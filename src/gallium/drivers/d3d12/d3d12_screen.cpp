@@ -226,7 +226,7 @@ d3d12_init_screen_caps(struct d3d12_screen *screen)
 {
    struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
 
-   caps->accelerated = screen->vendor_id != HW_VENDOR_MICROSOFT ? 1 : 0;
+   caps->accelerated = !screen->is_software;
    caps->uma = screen->architecture.UMA;
    caps->video_memory = d3d12_get_video_mem(&screen->base);
 
@@ -371,8 +371,10 @@ d3d12_init_screen_caps(struct d3d12_screen *screen)
    caps->max_varyings = D3D12_PS_INPUT_REGISTER_COUNT - 1;
 
    caps->max_combined_shader_output_resources =
-      screen->max_feature_level <= D3D_FEATURE_LEVEL_11_0 ? D3D12_PS_CS_UAV_REGISTER_COUNT :
-      (screen->opts.ResourceBindingTier <= D3D12_RESOURCE_BINDING_TIER_2 ? D3D12_UAV_SLOT_COUNT : 0);
+      screen->opts.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3 ? 0 :
+      (screen->max_feature_level <= D3D_FEATURE_LEVEL_11_0 &&
+       screen->opts.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_1 ?
+       D3D12_PS_CS_UAV_REGISTER_COUNT : D3D12_UAV_SLOT_COUNT);
 
    caps->start_instance = true;
    caps->draw_parameters = true;
@@ -967,12 +969,8 @@ create_device(util_dl_library *d3d12_mod, IUnknown *adapter, ID3D12DeviceFactory
 static bool
 can_attribute_at_vertex(struct d3d12_screen *screen)
 {
-   switch (screen->vendor_id)  {
-   case HW_VENDOR_MICROSOFT:
-      return true;
-   default:
-      return screen->opts3.BarycentricsSupported;
-   }
+   return (screen->vendor_id == HW_VENDOR_MICROSOFT && screen->is_software) ||
+          screen->opts3.BarycentricsSupported;
 }
 
 static bool
@@ -1897,7 +1895,7 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
       screen->support_shader_images = can_shader_image_load_all_formats(screen);
       static constexpr uint64_t known_good_warp_version_build = 22000ull;
       bool warp_with_broken_int64 =
-         (screen->vendor_id == HW_VENDOR_MICROSOFT &&
+         (screen->vendor_id == HW_VENDOR_MICROSOFT && screen->is_software &&
             (screen->driver_version >> 48) > 1 && (screen->driver_version >> 48) <= 10 &&
             ((screen->driver_version >> 16) & 0xffff) < known_good_warp_version_build);
       unsigned supported_int_sizes = 32 | (screen->opts1.Int64ShaderOps && !warp_with_broken_int64 ? 64 : 0);

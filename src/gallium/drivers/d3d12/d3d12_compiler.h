@@ -237,10 +237,13 @@ struct d3d12_gs_variant_key
          unsigned front_ccw:1;
          unsigned edge_flag_fix:1;
          unsigned flatshade_first:1;
+         unsigned line:1;
+         unsigned line_adjacency:1;
       };
       uint64_t all;
    };
    uint64_t flat_varyings;
+   uint64_t flat_varyings_frac[4];
    struct d3d12_varying_info *varyings;
 };
 

@@ -180,6 +180,7 @@ d3d12_init_dxgi_screen(struct d3d12_screen *dscreen)
    screen->adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver_version);
    screen->base.driver_version = driver_version.QuadPart;
 
+   screen->base.is_software = (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
    screen->base.vendor_id = adapter_desc.VendorId;
    screen->base.device_id = adapter_desc.DeviceId;
    screen->base.subsys_id = adapter_desc.SubSysId;

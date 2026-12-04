@@ -41,6 +41,12 @@ load_dxil_mod()
    if (mod)
       return mod;
 
+#if defined(_M_X64)
+   mod = LoadLibraryExW(L"appsandbox-mesa-dxil-x64.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (mod)
+      return mod;
+#endif
+
    /* If that fails, try to load it next to the current module, so we can
     * ship DXIL.dll next to the GLon12 DLL.
     */

@@ -163,7 +163,8 @@ d3d12_wgl_framebuffer_resize(stw_winsys_framebuffer *fb,
    desc.Width = templ->width0;
    desc.Height = templ->height0;
    desc.SampleDesc.Count = 1;
-   desc.AlphaMode = util_format_has_alpha(templ->format) ?
+   desc.AlphaMode = util_format_has_alpha(templ->format) &&
+      !driQueryOptionb(&stw_dev->option_cache, "wgl_opaque_window") ?
       DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
    desc.Scaling = DXGI_SCALING_STRETCH;

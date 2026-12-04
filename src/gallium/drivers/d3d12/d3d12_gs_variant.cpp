@@ -192,11 +192,13 @@ d3d12_begin_emit_primitives_gs(struct emit_primitives_context *emit_ctx,
                                                 "edgeflags");
 
    nir_shader *nir = b->shader;
+   unsigned vertices_in = key->line ? (key->line_adjacency ? 4 : 2) : 3;
    nir->info.inputs_read = varyings;
    nir->info.outputs_written = varyings;
-   nir->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   nir->info.gs.input_primitive = key->line ?
+      (key->line_adjacency ? MESA_PRIM_LINES_ADJACENCY : MESA_PRIM_LINES) : MESA_PRIM_TRIANGLES;
    nir->info.gs.output_primitive = output_primitive;
-   nir->info.gs.vertices_in = 3;
+   nir->info.gs.vertices_in = static_cast<uint8_t>(vertices_in);
    nir->info.gs.vertices_out = static_cast<uint16_t>(vertices_out);
    nir->info.gs.invocations = 1;
    nir->info.gs.active_stream_mask = 1;
@@ -211,7 +213,7 @@ d3d12_begin_emit_primitives_gs(struct emit_primitives_context *emit_ctx,
          snprintf(tmp, ARRAY_SIZE(tmp), "in_%d", emit_ctx->num_vars);
          emit_ctx->in[emit_ctx->num_vars] = nir_variable_create(nir,
                                                                 nir_var_shader_in,
-                                                                glsl_array_type(key->varyings->slots[i].types[j], 3, 0),
+                                                                glsl_array_type(key->varyings->slots[i].types[j], vertices_in, 0),
                                                                 tmp);
          emit_ctx->in[emit_ctx->num_vars]->data.location = i;
          emit_ctx->in[emit_ctx->num_vars]->data.location_frac = j;
@@ -295,7 +297,7 @@ d3d12_begin_emit_primitives_gs(struct emit_primitives_context *emit_ctx,
    emit_ctx->loop = nir_push_loop(b);
 
    emit_ctx->loop_index = nir_load_deref(b, emit_ctx->loop_index_deref);
-   nir_def *cmp = nir_ige_imm(b, emit_ctx->loop_index, 3);
+   nir_def *cmp = nir_ige_imm(b, emit_ctx->loop_index, key->line ? 2 : 3);
    nir_break_if(b, cmp);
 
    if (edgeflag_var) {
@@ -429,6 +431,28 @@ d3d12_emit_lines(struct d3d12_context *ctx, struct d3d12_gs_variant_key *key)
 }
 
 static d3d12_shader_selector*
+d3d12_emit_flat_lines(struct d3d12_context *ctx, struct d3d12_gs_variant_key *key)
+{
+   struct emit_primitives_context emit_ctx = {0};
+   nir_builder *b = &emit_ctx.b;
+
+   d3d12_begin_emit_primitives_gs(&emit_ctx, ctx, key, MESA_PRIM_LINE_STRIP, 2);
+
+   unsigned first_vertex = key->line_adjacency ? 1 : 0;
+   for (unsigned i = 0; i < emit_ctx.num_vars; ++i) {
+      nir_variable *input = emit_ctx.in[i];
+      bool flat = key->flat_varyings_frac[input->data.location_frac] & BITFIELD64_BIT(input->data.location);
+      nir_def *index = flat ? nir_imm_int(b, first_vertex + 1) :
+                              nir_iadd_imm(b, emit_ctx.loop_index, first_vertex);
+      copy_vars(b, nir_build_deref_var(b, emit_ctx.out[i]),
+                   nir_build_deref_array(b, nir_build_deref_var(b, input), index));
+   }
+   nir_emit_vertex(b, 0);
+
+   return d3d12_finish_emit_primitives_gs(&emit_ctx, true);
+}
+
+static d3d12_shader_selector*
 d3d12_emit_triangles(struct d3d12_context *ctx, struct d3d12_gs_variant_key *key)
 {
    struct emit_primitives_context emit_ctx = {0};
@@ -506,6 +530,8 @@ create_geometry_shader_variant(struct d3d12_context *ctx, struct d3d12_gs_varian
 
    if (key->passthrough)
       gs = d3d12_make_passthrough_gs(ctx, key);
+   else if (key->line)
+      gs = d3d12_emit_flat_lines(ctx, key);
    else if (key->provoking_vertex > 0 || key->alternate_tri)
       gs = d3d12_emit_triangles(ctx, key);
    else if (key->fill_mode == PIPE_POLYGON_MODE_POINT)

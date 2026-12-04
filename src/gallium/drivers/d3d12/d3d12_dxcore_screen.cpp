@@ -208,8 +208,10 @@ d3d12_init_dxcore_screen(struct d3d12_screen *dscreen)
    }
 
    DXCoreHardwareID hardware_ids = {};
+   bool is_hardware;
    uint64_t dedicated_video_memory, dedicated_system_memory, shared_system_memory;
-   if (FAILED(screen->adapter->GetProperty(DXCoreAdapterProperty::HardwareID, &hardware_ids)) ||
+   if (FAILED(screen->adapter->GetProperty(DXCoreAdapterProperty::IsHardware, &is_hardware)) ||
+       FAILED(screen->adapter->GetProperty(DXCoreAdapterProperty::HardwareID, &hardware_ids)) ||
        FAILED(screen->adapter->GetProperty(DXCoreAdapterProperty::DedicatedAdapterMemory, &dedicated_video_memory)) ||
        FAILED(screen->adapter->GetProperty(DXCoreAdapterProperty::DedicatedSystemMemory, &dedicated_system_memory)) ||
        FAILED(screen->adapter->GetProperty(DXCoreAdapterProperty::SharedSystemMemory, &shared_system_memory)) ||
@@ -221,6 +223,7 @@ d3d12_init_dxcore_screen(struct d3d12_screen *dscreen)
       return false;
    }
 
+   screen->base.is_software = !is_hardware;
    screen->base.vendor_id = hardware_ids.vendorID;
    screen->base.device_id = hardware_ids.deviceID;
    screen->base.subsys_id = hardware_ids.subSysID;

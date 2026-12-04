@@ -451,6 +451,38 @@ has_flat_varyings(struct d3d12_context *ctx)
 }
 
 static bool
+can_lower_line_flatshade(struct d3d12_context *ctx)
+{
+   struct d3d12_shader_selector *gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
+   if ((gs && !gs->is_variant) || ctx->gfx_pipeline_state.num_so_targets)
+      return false;
+
+   struct d3d12_shader_selector *vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
+   struct d3d12_shader_selector *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   if (!vs || !fs)
+      return false;
+
+   nir_foreach_variable_with_modes(input, fs->initial, nir_var_shader_in) {
+      if (input->data.interpolation != INTERP_MODE_FLAT ||
+          (input->data.location < VARYING_SLOT_VAR0 && input->data.location > VARYING_SLOT_TEX7))
+         continue;
+
+      bool matched = false;
+      nir_foreach_variable_with_modes(output, vs->initial, nir_var_shader_out) {
+         if (input->data.location == output->data.location &&
+             input->data.location_frac == output->data.location_frac &&
+             glsl_get_bare_type(input->type) == glsl_get_bare_type(output->type)) {
+            matched = true;
+            break;
+         }
+      }
+      if (!matched)
+         return false;
+   }
+   return true;
+}
+
+static bool
 needs_vertex_reordering(struct d3d12_selection_context *sel_ctx, const struct pipe_draw_info *dinfo)
 {
    struct d3d12_context *ctx = sel_ctx->ctx;
@@ -460,9 +492,19 @@ needs_vertex_reordering(struct d3d12_selection_context *sel_ctx, const struct pi
    if (fill_mode_lowered(ctx, dinfo) != PIPE_POLYGON_MODE_FILL)
       return false;
 
-   /* TODO add support for line primitives */
-   if (u_reduced_prim((mesa_prim)dinfo->mode) == MESA_PRIM_LINES)
-      return false;
+   if (u_reduced_prim((mesa_prim)dinfo->mode) == MESA_PRIM_LINES) {
+      switch (dinfo->mode) {
+      case MESA_PRIM_LINES:
+      case MESA_PRIM_LINE_STRIP:
+      case MESA_PRIM_LINES_ADJACENCY:
+      case MESA_PRIM_LINE_STRIP_ADJACENCY:
+         return flat && sel_ctx->provoking_vertex > 0 &&
+                !d3d12_screen(ctx->base.screen)->have_load_at_vertex &&
+                can_lower_line_flatshade(ctx);
+      default:
+         return false;
+      }
+   }
 
    /* When flat shading a triangle and provoking vertex is not the first one, we use load_at_vertex.
       If not available for this adapter, or if it's a triangle strip, we need to reorder the vertices */
@@ -620,7 +662,8 @@ d3d12_varying_cache_destroy(struct d3d12_screen *screen) {
 
 
 static void
-validate_geometry_shader_variant(struct d3d12_selection_context *sel_ctx)
+validate_geometry_shader_variant(struct d3d12_selection_context *sel_ctx,
+                                 const struct pipe_draw_info *dinfo)
 {
    struct d3d12_context *ctx = sel_ctx->ctx;
    d3d12_shader_selector *gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
@@ -632,9 +675,7 @@ validate_geometry_shader_variant(struct d3d12_selection_context *sel_ctx)
    d3d12_shader_selector* vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
    d3d12_shader_selector* fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
 
-   struct d3d12_gs_variant_key key;
-   key.all = 0;
-   key.flat_varyings = 0;
+   struct d3d12_gs_variant_key key = {};
 
    /* Fill the geometry shader variant key */
    if (sel_ctx->fill_mode_lowered != PIPE_POLYGON_MODE_FILL) {
@@ -650,9 +691,18 @@ validate_geometry_shader_variant(struct d3d12_selection_context *sel_ctx)
    } else if (sel_ctx->needs_point_sprite_lowering) {
       key.passthrough = true;
    } else if (sel_ctx->needs_vertex_reordering) {
-      /* TODO support cases where flat shading (pv != 0) and xfb are enabled, or lines */
       key.provoking_vertex = sel_ctx->provoking_vertex;
       key.alternate_tri = sel_ctx->alternate_tri;
+      key.line = u_reduced_prim((mesa_prim)dinfo->mode) == MESA_PRIM_LINES;
+      if (key.line) {
+         key.line_adjacency = dinfo->mode == MESA_PRIM_LINES_ADJACENCY ||
+                              dinfo->mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
+         nir_foreach_variable_with_modes(input, fs->initial, nir_var_shader_in) {
+            if (input->data.interpolation == INTERP_MODE_FLAT &&
+                (input->data.location >= VARYING_SLOT_VAR0 || input->data.location <= VARYING_SLOT_TEX7))
+               key.flat_varyings_frac[input->data.location_frac] |= BITFIELD64_BIT(input->data.location);
+         }
+      }
    }
 
    if (vs->initial_output_vars == nullptr) {
@@ -1509,7 +1559,7 @@ d3d12_select_shader_variants(struct d3d12_context *ctx, const struct pipe_draw_i
    d3d12_shader_selector* gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
    if (gs == nullptr || gs->is_variant) {
       if (sel_ctx.fill_mode_lowered != PIPE_POLYGON_MODE_FILL || sel_ctx.needs_point_sprite_lowering || sel_ctx.needs_vertex_reordering)
-         validate_geometry_shader_variant(&sel_ctx);
+         validate_geometry_shader_variant(&sel_ctx, dinfo);
       else if (gs != nullptr) {
          ctx->gfx_stages[MESA_SHADER_GEOMETRY] = NULL;
       }
