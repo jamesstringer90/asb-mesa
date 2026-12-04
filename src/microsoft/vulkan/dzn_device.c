@@ -2417,11 +2417,12 @@ dzn_queue_init(struct dzn_queue *queue,
       return vk_error(device->vk.physical->instance, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   if (FAILED(ID3D12Device1_CreateFence(device->dev, 0,
+   D3D12_FENCE_FLAGS fence_flags = D3D12_FENCE_FLAG_NONE;
 #ifdef HAVE_ASB_DRM
-                                        device->asb_bridge ? D3D12_FENCE_FLAG_SHARED :
+   if (device->asb_bridge)
+      fence_flags = D3D12_FENCE_FLAG_SHARED;
 #endif
-                                        D3D12_FENCE_FLAG_NONE,
+   if (FAILED(ID3D12Device1_CreateFence(device->dev, 0, fence_flags,
                                         &IID_ID3D12Fence,
                                         (void **)&queue->fence))) {
       dzn_queue_finish(queue);
