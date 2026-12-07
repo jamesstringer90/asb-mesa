@@ -357,17 +357,17 @@ dxil_nir_fixup_tess_level_for_domain(nir_shader *nir)
             continue;
 
          progress = true;
-         if (new_array_size)
-            var->type = glsl_array_type(glsl_float_type(), new_array_size, 0);
-         else {
-            exec_node_remove(&var->node);
-            ralloc_free(var);
-         }
-
          struct remove_tess_level_accesses_data pass_data = {
             .location = var->data.location,
             .size = new_array_size
          };
+
+         if (new_array_size)
+            var->type = glsl_array_type(glsl_float_type(), new_array_size, 0);
+         else {
+            var->data.mode = 0;
+            exec_node_remove(&var->node);
+         }
 
          nir_shader_instructions_pass(nir, remove_tess_level_accesses,
             nir_metadata_control_flow, &pass_data);
