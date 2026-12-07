@@ -38,6 +38,7 @@
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/u_dl.h"
+#include "util/simple_mtx.h"
 
 #include "dzn_drirc.h"
 
@@ -257,6 +258,51 @@ static const struct debug_control dzn_debug_options[] = {
    { NULL, 0 }
 };
 
+struct dzn_memory_account {
+   struct list_head link;
+   LUID luid;
+   uint32_t refs;
+   uint64_t usage[VK_MAX_MEMORY_HEAPS];
+};
+
+static simple_mtx_t dzn_memory_accounts_mutex = SIMPLE_MTX_INITIALIZER;
+static struct list_head dzn_memory_accounts = { &dzn_memory_accounts, &dzn_memory_accounts };
+
+static struct dzn_memory_account *
+dzn_memory_account_acquire(LUID luid)
+{
+   struct dzn_memory_account *account;
+   simple_mtx_lock(&dzn_memory_accounts_mutex);
+   LIST_FOR_EACH_ENTRY(account, &dzn_memory_accounts, link) {
+      if (account->luid.LowPart == luid.LowPart && account->luid.HighPart == luid.HighPart) {
+         account->refs++;
+         simple_mtx_unlock(&dzn_memory_accounts_mutex);
+         return account;
+      }
+   }
+   account = calloc(1, sizeof(*account));
+   if (account) {
+      account->luid = luid;
+      account->refs = 1;
+      list_addtail(&account->link, &dzn_memory_accounts);
+   }
+   simple_mtx_unlock(&dzn_memory_accounts_mutex);
+   return account;
+}
+
+static void
+dzn_memory_account_release(struct dzn_memory_account *account)
+{
+   if (!account)
+      return;
+   simple_mtx_lock(&dzn_memory_accounts_mutex);
+   if (!--account->refs) {
+      list_del(&account->link);
+      free(account);
+   }
+   simple_mtx_unlock(&dzn_memory_accounts_mutex);
+}
+
 static void
 dzn_physical_device_release(struct dzn_physical_device *pdev)
 {
@@ -280,6 +326,8 @@ dzn_physical_device_release(struct dzn_physical_device *pdev)
 
    if (pdev->adapter)
       IUnknown_Release(pdev->adapter);
+
+   dzn_memory_account_release(pdev->memory_account);
 }
 
 static void
@@ -1235,6 +1283,12 @@ dzn_physical_device_create(struct vk_instance *instance,
       pdev->dev13 = NULL;
    dzn_physical_device_cache_caps(pdev);
    dzn_physical_device_init_memory(pdev);
+   pdev->memory_account = dzn_memory_account_acquire(pdev->desc.adapter_luid);
+   if (!pdev->memory_account) {
+      list_del(&pdev->vk.link);
+      dzn_physical_device_destroy(&pdev->vk);
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    dzn_physical_device_init_uuids(pdev);
 
    if (dzn_instance->debug_flags & DZN_DEBUG_MULTIVIEW)
@@ -2192,21 +2246,28 @@ dzn_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
          VkPhysicalDeviceMemoryBudgetPropertiesEXT* vk_physical_memory_budget_properties = (VkPhysicalDeviceMemoryBudgetPropertiesEXT*)ext;
          VK_FROM_HANDLE(dzn_physical_device, pdev, physicalDevice);
 
-         struct d3d12_memory_info memory_info;
-
+         struct d3d12_memory_info memory_info = { 0 };
          dzn_query_memory_info(pdev->adapter, &memory_info);
+         VkDeviceSize usage[VK_MAX_MEMORY_HEAPS];
+         simple_mtx_lock(&dzn_memory_accounts_mutex);
+         memcpy(usage, pdev->memory_account->usage, sizeof(usage));
+         simple_mtx_unlock(&dzn_memory_accounts_mutex);
 
          memset(vk_physical_memory_budget_properties->heapBudget, 0, sizeof(VkDeviceSize) * VK_MAX_MEMORY_HEAPS);
-         memset(vk_physical_memory_budget_properties->heapUsage,  0, sizeof(VkDeviceSize) * VK_MAX_MEMORY_HEAPS);
+         memset(vk_physical_memory_budget_properties->heapUsage, 0, sizeof(VkDeviceSize) * VK_MAX_MEMORY_HEAPS);
 
-         for(int i = 0; i < pMemoryProperties->memoryProperties.memoryHeapCount; i++){
-            if(pMemoryProperties->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT){
-               vk_physical_memory_budget_properties->heapBudget[i] = memory_info.budget_local;
-               vk_physical_memory_budget_properties->heapUsage[i]  = memory_info.usage_local;
-            } else {
-               vk_physical_memory_budget_properties->heapBudget[i] = memory_info.budget_nonlocal;
-               vk_physical_memory_budget_properties->heapUsage[i]  = memory_info.usage_nonlocal;
-            }
+         for (uint32_t i = 0; i < pdev->memory.memoryHeapCount; i++) {
+            const VkMemoryHeap *heap = &pdev->memory.memoryHeaps[i];
+            bool local = heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+            uint64_t budget = local ? memory_info.budget_local : memory_info.budget_nonlocal;
+            uint64_t committed = local ? memory_info.usage_local : memory_info.usage_nonlocal;
+            bool have_budget = local ? memory_info.local_valid : memory_info.nonlocal_valid;
+            uint64_t available = have_budget ? budget - MIN2(budget, committed) : heap->size;
+            uint64_t used = usage[i];
+            uint64_t reported_budget = MIN2(used, heap->size);
+            reported_budget += MIN2(available, heap->size - reported_budget);
+            vk_physical_memory_budget_properties->heapUsage[i] = used;
+            vk_physical_memory_budget_properties->heapBudget[i] = MIN2(heap->size, MAX2(reported_budget, 1));
          }
       }
       else {
@@ -2918,6 +2979,14 @@ dzn_device_memory_destroy(struct dzn_device_memory *mem,
       close((int)(intptr_t)mem->export_handle);
 #endif
 
+   if (mem->accounted) {
+      struct dzn_physical_device *pdev =
+         container_of(device->vk.physical, struct dzn_physical_device, vk);
+      simple_mtx_lock(&dzn_memory_accounts_mutex);
+      assert(pdev->memory_account->usage[mem->heap_index] >= mem->size);
+      pdev->memory_account->usage[mem->heap_index] -= mem->size;
+      simple_mtx_unlock(&dzn_memory_accounts_mutex);
+   }
    vk_object_base_finish(&mem->base);
    vk_free2(&device->vk.alloc, pAllocator, mem);
 }
@@ -3336,6 +3405,18 @@ dzn_device_memory_create(struct dzn_device *device,
                                                  dwAccess, name, &mem->export_handle)))
          goto cleanup;
    }
+
+   mem->heap_index = mem_type->heapIndex;
+   simple_mtx_lock(&dzn_memory_accounts_mutex);
+   uint64_t *used = &pdevice->memory_account->usage[mem->heap_index];
+   if (mem->size > UINT64_MAX - *used) {
+      simple_mtx_unlock(&dzn_memory_accounts_mutex);
+      error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      goto cleanup;
+   }
+   *used += mem->size;
+   mem->accounted = true;
+   simple_mtx_unlock(&dzn_memory_accounts_mutex);
 
 #ifdef HAVE_ASB_DRM
    if ((export_flags & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) && dma_buf_fd < 0) {
