@@ -163,5 +163,33 @@ dxil_nir_lower_vs_vertex_conversion(nir_shader *s,
                                        lower_vs_vertex_conversion_filter,
                                        lower_vs_vertex_conversion_impl,
                                        target_formats);
+
+   nir_foreach_shader_in_variable(var, s) {
+      enum glsl_base_type base_type;
+      switch (get_input_target_format(var, target_formats)) {
+      case PIPE_FORMAT_R8G8B8A8_USCALED:
+      case PIPE_FORMAT_R16G16B16A16_USCALED:
+         base_type = GLSL_TYPE_UINT;
+         break;
+      case PIPE_FORMAT_R8G8B8A8_SSCALED:
+      case PIPE_FORMAT_R16G16B16A16_SSCALED:
+         base_type = GLSL_TYPE_INT;
+         break;
+      default:
+         continue;
+      }
+
+      const struct glsl_type *element = glsl_without_array(var->type);
+      const struct glsl_type *type =
+         glsl_vector_type(base_type, glsl_get_vector_elements(element));
+      if (glsl_type_is_matrix(element))
+         type = glsl_array_type(type, glsl_get_matrix_columns(element), 0);
+      var->type = glsl_type_wrap_in_arrays(type, var->type);
+      result = true;
+   }
+
+   if (result)
+      nir_fixup_deref_types(s);
+
    return result;
 }
