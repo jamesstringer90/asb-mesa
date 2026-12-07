@@ -989,6 +989,17 @@ d3d12_fill_shader_key(struct d3d12_selection_context *sel_ctx,
    } else if (stage == MESA_SHADER_FRAGMENT) {
       key->fs.missing_dual_src_outputs = sel_ctx->missing_dual_src_outputs;
       key->fs.frag_result_color_lowering = sel_ctx->frag_result_color_lowering;
+      if (sel->initial->info.fs.untyped_color_outputs) {
+         const struct pipe_framebuffer_state &fb = sel_ctx->ctx->fb;
+         for (unsigned i = 0; i < fb.nr_cbufs; ++i) {
+            if (!fb.cbufs[i].texture)
+               continue;
+            if (util_format_is_pure_uint(fb.cbufs[i].format))
+               key->fs.integer_output_types |= 1u << (2 * i);
+            else if (util_format_is_pure_sint(fb.cbufs[i].format))
+               key->fs.integer_output_types |= 2u << (2 * i);
+         }
+      }
       key->fs.manual_depth_range = sel_ctx->manual_depth_range;
       key->fs.polygon_stipple = sel_ctx->ctx->pstipple.enabled &&
          sel_ctx->ctx->gfx_pipeline_state.rast->base.poly_stipple_enable;
@@ -1155,6 +1166,30 @@ select_shader_variant(struct d3d12_selection_context *sel_ctx, d3d12_shader_sele
       } else if (key.fs.frag_result_color_lowering) {
          NIR_PASS(_, new_nir_variant, nir_lower_fragcolor,
                     key.fs.frag_result_color_lowering);
+      }
+
+      if (key.fs.integer_output_types) {
+         bool changed = false;
+         nir_foreach_variable_with_modes(var, new_nir_variant, nir_var_shader_out) {
+            unsigned slot;
+            if (var->data.location == FRAG_RESULT_COLOR)
+               slot = 0;
+            else if (var->data.location >= FRAG_RESULT_DATA0 &&
+                     var->data.location <= FRAG_RESULT_DATA7)
+               slot = var->data.location - FRAG_RESULT_DATA0;
+            else
+               continue;
+
+            unsigned type = (key.fs.integer_output_types >> (2 * slot)) & 3u;
+            if (type && glsl_type_is_vector_or_scalar(var->type) &&
+                glsl_get_bit_size(var->type) == 32) {
+               var->type = glsl_vector_type(type == 1 ? GLSL_TYPE_UINT : GLSL_TYPE_INT,
+                                            glsl_get_vector_elements(var->type));
+               changed = true;
+            }
+         }
+         if (changed)
+            NIR_PASS(_, new_nir_variant, nir_fixup_deref_types);
       }
 
       if (key.fs.manual_depth_range)
