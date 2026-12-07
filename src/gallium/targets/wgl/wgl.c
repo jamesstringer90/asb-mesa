@@ -92,9 +92,13 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 #endif
 #ifdef GALLIUM_D3D12
    if (strcmp(driver, "d3d12") == 0) {
-      screen = d3d12_wgl_create_screen(winsys, hDC);
-      if (screen)
-         use_d3d12 = true;
+      HMODULE module;
+      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             (LPCWSTR)&use_d3d12, &module)) {
+         screen = d3d12_wgl_create_screen(winsys, hDC);
+         if (screen)
+            use_d3d12 = true;
+      }
    }
 #endif
 #ifdef GALLIUM_ZINK
