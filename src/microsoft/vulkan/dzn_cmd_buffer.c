@@ -2487,24 +2487,32 @@ dzn_cmd_buffer_copy_buf2img_region(struct dzn_cmd_buffer *cmdbuf,
    D3D12_TEXTURE_COPY_LOCATION src_buf_loc =
       dzn_buffer_get_copy_loc(src_buffer, dst_image->vk.format, &region, aspect, l);
 
-   if (dzn_buffer_supports_region_copy(pdev, &src_buf_loc)) {
-      /* RowPitch and Offset are properly aligned, we can copy
-       * the whole thing in one call.
-       */
+   const bool split_depth = region.imageExtent.depth > blkd &&
+      region.bufferImageHeight > region.imageExtent.height;
+   if (dzn_buffer_supports_region_copy(pdev, &src_buf_loc) &&
+       (!split_depth || pdev->options13.UnrestrictedBufferTextureCopyPitchSupported)) {
+      const uint32_t depth_step = split_depth ? blkd : region.imageExtent.depth;
       D3D12_BOX src_box = {
          .left = 0,
          .top = 0,
          .front = 0,
          .right = region.imageExtent.width,
          .bottom = region.imageExtent.height,
-         .back = region.imageExtent.depth,
       };
 
-      ID3D12GraphicsCommandList1_CopyTextureRegion(cmdlist, &dst_img_loc,
-                                                   region.imageOffset.x,
-                                                   region.imageOffset.y,
-                                                   region.imageOffset.z,
-                                                   &src_buf_loc, &src_box);
+      for (uint32_t z = 0; z < region.imageExtent.depth; z += depth_step) {
+         src_box.back = MIN2(depth_step, region.imageExtent.depth - z);
+         if (split_depth) {
+            src_buf_loc = dzn_buffer_get_copy_loc(src_buffer, dst_image->vk.format,
+                                                  &region, aspect, l + z / blkd);
+            src_buf_loc.PlacedFootprint.Footprint.Depth = src_box.back;
+         }
+         ID3D12GraphicsCommandList1_CopyTextureRegion(cmdlist, &dst_img_loc,
+                                                      region.imageOffset.x,
+                                                      region.imageOffset.y,
+                                                      region.imageOffset.z + z,
+                                                      &src_buf_loc, &src_box);
+      }
       return;
    }
 
@@ -2568,22 +2576,31 @@ dzn_cmd_buffer_copy_img2buf_region(struct dzn_cmd_buffer *cmdbuf,
    D3D12_TEXTURE_COPY_LOCATION dst_buf_loc =
       dzn_buffer_get_copy_loc(dst_buffer, src_image->vk.format, &region, aspect, l);
 
-   if (dzn_buffer_supports_region_copy(pdev, &dst_buf_loc)) {
-      /* RowPitch and Offset are properly aligned on 256 bytes, we can copy
-       * the whole thing in one call.
-       */
+   const bool split_depth = region.imageExtent.depth > blkd &&
+      region.bufferImageHeight > region.imageExtent.height;
+   if (dzn_buffer_supports_region_copy(pdev, &dst_buf_loc) &&
+       (!split_depth || pdev->options13.UnrestrictedBufferTextureCopyPitchSupported)) {
+      const uint32_t depth_step = split_depth ? blkd : region.imageExtent.depth;
       D3D12_BOX src_box = {
          .left = (UINT)region.imageOffset.x,
          .top = (UINT)region.imageOffset.y,
-         .front = (UINT)region.imageOffset.z,
          .right = (UINT)(region.imageOffset.x + region.imageExtent.width),
          .bottom = (UINT)(region.imageOffset.y + region.imageExtent.height),
-         .back = (UINT)(region.imageOffset.z + region.imageExtent.depth),
       };
 
-      ID3D12GraphicsCommandList1_CopyTextureRegion(cmdlist, &dst_buf_loc,
-                                                   0, 0, 0, &src_img_loc,
-                                                   &src_box);
+      for (uint32_t z = 0; z < region.imageExtent.depth; z += depth_step) {
+         const uint32_t depth = MIN2(depth_step, region.imageExtent.depth - z);
+         src_box.front = region.imageOffset.z + z;
+         src_box.back = src_box.front + depth;
+         if (split_depth) {
+            dst_buf_loc = dzn_buffer_get_copy_loc(dst_buffer, src_image->vk.format,
+                                                  &region, aspect, l + z / blkd);
+            dst_buf_loc.PlacedFootprint.Footprint.Depth = depth;
+         }
+         ID3D12GraphicsCommandList1_CopyTextureRegion(cmdlist, &dst_buf_loc,
+                                                      0, 0, 0, &src_img_loc,
+                                                      &src_box);
+      }
       return;
    }
 

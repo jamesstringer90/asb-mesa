@@ -3692,6 +3692,8 @@ dzn_buffer_get_copy_loc(const struct dzn_buffer *buf,
       container_of(buf->base.device->physical, struct dzn_physical_device, vk);
    const uint32_t buffer_row_length =
       region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width;
+   const uint32_t buffer_image_height =
+      region->bufferImageHeight ? region->bufferImageHeight : region->imageExtent.height;
 
    VkFormat plane_format = dzn_image_get_plane_format(format, aspect);
 
@@ -3715,9 +3717,9 @@ dzn_buffer_get_copy_loc(const struct dzn_buffer *buf,
      },
    };
 
-   uint32_t buffer_layer_stride =
-      loc.PlacedFootprint.Footprint.RowPitch *
-      DIV_ROUND_UP(loc.PlacedFootprint.Footprint.Height, blkh);
+   uint64_t buffer_layer_stride =
+      (uint64_t)loc.PlacedFootprint.Footprint.RowPitch *
+      DIV_ROUND_UP(buffer_image_height, blkh);
 
    loc.PlacedFootprint.Offset =
       region->bufferOffset + (layer * buffer_layer_stride);
@@ -3746,12 +3748,12 @@ dzn_buffer_get_line_copy_loc(const struct dzn_buffer *buf, VkFormat format,
    D3D12_TEXTURE_COPY_LOCATION new_loc = *loc;
    uint32_t buffer_row_stride =
       DIV_ROUND_UP(buffer_row_length, blkw) * blksz;
-   uint32_t buffer_layer_stride =
-      buffer_row_stride *
+   uint64_t buffer_layer_stride =
+      (uint64_t)buffer_row_stride *
       DIV_ROUND_UP(buffer_image_height, blkh);
 
    uint64_t tex_offset =
-      ((y / blkh) * buffer_row_stride) +
+      ((uint64_t)(y / blkh) * buffer_row_stride) +
       ((z / blkd) * buffer_layer_stride);
    uint64_t offset = loc->PlacedFootprint.Offset + tex_offset;
    uint32_t offset_alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
