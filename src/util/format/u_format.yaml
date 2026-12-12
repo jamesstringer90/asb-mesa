@@ -731,8 +731,8 @@
   layout: other
   colorspace: YUV
   subsampling: 444
-  block: {width: 4, height: 4, depth: 1}
-  channels: [UN8]
+  block: {width: 1, height: 1, depth: 1}
+  channels: [UN8, UN8, UN8, UN8]
   swizzles: [X, Y, Z, W]
 - name: X8Y8U8V8_444_UNORM
   alias: XYUV

@@ -50,6 +50,9 @@ static const VAImageFormat formats[] =
    {VA_FOURCC('Y','U','Y','V')},
    {VA_FOURCC('Y','U','Y','2')},
    {VA_FOURCC('U','Y','V','Y')},
+   {VA_FOURCC_Y210, VA_LSB_FIRST, 32},
+   {VA_FOURCC('X','Y','U','V'), VA_LSB_FIRST, 32},
+   {VA_FOURCC_Y410, VA_LSB_FIRST, 32},
    {VA_FOURCC('Y','8','0','0')},
    {VA_FOURCC('4','4','4','P')},
    {VA_FOURCC('4','2','2','V')},
@@ -107,9 +110,10 @@ vlVaQueryImageFormats(VADriverContextP ctx, VAImageFormat *format_list, int *num
    pscreen = VL_VA_PSCREEN(ctx);
    for (i = 0; i < ARRAY_SIZE(formats); ++i) {
       format = VaFourccToPipeFormat(formats[i].fourcc);
-      if (pscreen->is_video_format_supported(pscreen, format,
-          PIPE_VIDEO_PROFILE_UNKNOWN,
-          PIPE_VIDEO_ENTRYPOINT_BITSTREAM))
+      if (pscreen->is_video_format_supported(pscreen, format, PIPE_VIDEO_PROFILE_UNKNOWN,
+                                             PIPE_VIDEO_ENTRYPOINT_BITSTREAM) ||
+          pscreen->is_video_format_supported(pscreen, format, PIPE_VIDEO_PROFILE_UNKNOWN,
+                                             PIPE_VIDEO_ENTRYPOINT_PROCESSING))
          format_list[(*num_formats)++] = formats[i];
    }
 
@@ -197,6 +201,9 @@ vlVaCreateImage(VADriverContextP ctx, VAImageFormat *format, int width, int heig
    case VA_FOURCC('A','B','3','0'):
    case VA_FOURCC('X','R','3','0'):
    case VA_FOURCC('X','B','3','0'):
+   case VA_FOURCC_Y210:
+   case VA_FOURCC('X','Y','U','V'):
+   case VA_FOURCC_Y410:
       img->num_planes = 1;
       img->pitches[0] = w * 4;
       img->offsets[0] = 0;

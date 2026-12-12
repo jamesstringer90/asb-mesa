@@ -31,7 +31,7 @@ handlePictureParameterBuffer(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *
       break;
 
    case PIPE_VIDEO_FORMAT_HEVC:
-      vlVaHandlePictureParameterBufferHEVC(drv, context, buf);
+      vaStatus = vlVaHandlePictureParameterBufferHEVC(drv, context, buf);
       break;
 
    case PIPE_VIDEO_FORMAT_JPEG:
@@ -49,6 +49,9 @@ handlePictureParameterBuffer(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *
    default:
       break;
    }
+
+   if (vaStatus != VA_STATUS_SUCCESS)
+      return vaStatus;
 
    /* Create the decoder once max_references is known. */
    if (!context->decoder) {

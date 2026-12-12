@@ -165,6 +165,19 @@ typedef struct _DXVA_PicParams_HEVC {
     uint16_t  ReservedBits7;
     uint32_t    StatusReportFeedbackNumber;
 } DXVA_PicParams_HEVC, *LPDXVA_PicParams_HEVC;
+
+struct DXVA_PicParams_HEVC_RangeExt {
+   DXVA_PicParams_HEVC params;
+   uint16_t dwRangeExtensionFlags;
+   uint8_t diff_cu_chroma_qp_offset_depth;
+   uint8_t log2_sao_offset_scale_luma;
+   uint8_t log2_sao_offset_scale_chroma;
+   uint8_t log2_max_transform_skip_block_size_minus2;
+   int8_t cb_qp_offset_list[6];
+   int8_t cr_qp_offset_list[6];
+   uint8_t chroma_qp_offset_list_len_minus1;
+   uint16_t ReservedBits9;
+};
 #pragma pack(pop, BeforeDXVApacking)
 
 static_assert(_countof(DXVA_PicParams_HEVC::RefPicSetStCurrBefore) == DXVA_RPS_COUNT, 

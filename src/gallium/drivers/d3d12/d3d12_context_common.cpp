@@ -200,13 +200,21 @@ d3d12_flush(struct pipe_context *pipe,
    struct d3d12_context *ctx = d3d12_context(pipe);
    struct d3d12_batch *batch = d3d12_current_batch(ctx);
 
+#ifdef HAVE_ASB_DRM
+   if (fence && ctx->in_fence_fd >= 0)
+      ctx->has_commands = true;
+#endif
    bool flushed = d3d12_flush_cmdlist(ctx);
 
    if (fence) {
-      if (flushed)
+      if (flushed && batch->fence)
          d3d12_fence_reference((struct d3d12_fence **)fence, batch->fence);
-      else
-         *fence = (pipe_fence_handle *)d3d12_create_fence(d3d12_screen(ctx->base.screen), false);
+      else {
+         struct d3d12_screen *screen = d3d12_screen(ctx->base.screen);
+         mtx_lock(&screen->submit_mutex);
+         *fence = (pipe_fence_handle *)d3d12_create_fence(screen, false);
+         mtx_unlock(&screen->submit_mutex);
+      }
    }
 }
 
@@ -220,6 +228,15 @@ d3d12_flush_resource(struct pipe_context *pctx,
    d3d12_transition_resource_state(ctx, res,
                                    D3D12_RESOURCE_STATE_COMMON,
                                    D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
+#ifdef HAVE_ASB_DRM
+   if (res->bo->asb_buffer && ctx->in_fence_fd < 0 && !ctx->barrier_scratch.size &&
+       !ctx->local_pending_barriers_bos.size && !ctx->pending_barriers_bos->entries &&
+       !d3d12_batch_has_references(d3d12_current_batch(ctx), res->bo, true)) {
+      const auto desc = GetDesc(res->bo->res);
+      if (d3d12_resource_supports_simultaneous_access(&desc))
+         return;
+   }
+#endif
    d3d12_apply_resource_states(ctx, false);
    d3d12_batch_reference_resource(d3d12_current_batch(ctx), res, true);
    ctx->has_commands = true;
@@ -241,6 +258,15 @@ d3d12_wait(struct pipe_context *pipe, struct pipe_fence_handle *pfence, uint64_t
 {
    struct d3d12_screen *screen = d3d12_screen(pipe->screen);
    struct d3d12_fence *fence = d3d12_fence(pfence);
+#ifdef HAVE_ASB_DRM
+   if (!fence->cmdqueue_fence) {
+      struct d3d12_context *ctx = d3d12_context(pipe);
+      if (sync_accumulate("d3d12", &ctx->in_fence_fd, fence->event_fd) < 0 ||
+          ctx->in_fence_fd < 0)
+         ctx->in_fence_failed = true;
+      return;
+   }
+#endif
    d3d12_flush_cmdlist(d3d12_context(pipe));
    d3d12_fence_wait_impl(fence, screen->cmdqueue, value);
 }
@@ -400,6 +426,8 @@ d3d12_get_reset_status(struct pipe_context *pctx)
 {
    struct d3d12_screen *screen = d3d12_screen(pctx->screen);
 #ifdef HAVE_ASB_DRM
+   if (d3d12_context(pctx)->in_fence_failed)
+      return PIPE_GUILTY_CONTEXT_RESET;
    if (p_atomic_read(&screen->asb_sync_failed))
       return PIPE_UNKNOWN_CONTEXT_RESET;
 #endif
@@ -610,6 +638,11 @@ d3d12_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.flush_resource = d3d12_flush_resource;
    ctx->base.fence_server_signal = d3d12_signal;
    ctx->base.fence_server_sync = d3d12_wait;
+#ifdef HAVE_ASB_DRM
+   ctx->in_fence_fd = -1;
+   if (screen->asb_bridge)
+      ctx->base.create_fence_fd = d3d12_create_fence_fd;
+#endif
    ctx->base.memory_barrier = d3d12_memory_barrier;
    ctx->base.texture_barrier = d3d12_texture_barrier;
 

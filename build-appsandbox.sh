@@ -10,10 +10,12 @@ sudo apt-get update
 sudo apt-get build-dep -y mesa
 sudo apt-get install -y meson ninja-build directx-headers-dev \
     llvm-21-dev libclc-21 libclc-21-dev llvm-spirv-21 \
-    libllvmspirvlib-21-dev libclang-21-dev
+    libllvmspirvlib-21-dev libclang-21-dev libudev-dev
 
 cd "$SOURCE"
+LLVM_NATIVE_FILE="$SOURCE/build-support/appsandbox-llvm.ini"
 meson setup --wipe --prefix="$PREFIX" --buildtype=release --strip \
+    --native-file="$LLVM_NATIVE_FILE" \
     -D gallium-drivers=llvmpipe,d3d12 \
     -D vulkan-drivers=swrast,microsoft-experimental \
     -D microsoft-clc=enabled \

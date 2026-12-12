@@ -42,6 +42,7 @@ struct asb_drm_buffer *asb_drm_buffer_create(struct asb_drm_bridge *bridge,
 void asb_drm_buffer_destroy(struct asb_drm_buffer *buffer);
 uint32_t asb_drm_buffer_handle(struct asb_drm_buffer *buffer);
 int asb_drm_buffer_fd(struct asb_drm_buffer *buffer);
+bool asb_drm_buffer_matches_fd(struct asb_drm_buffer *buffer, int fd);
 bool asb_drm_import_image(struct asb_drm_bridge *bridge, int fd,
                           struct asb_drm_image *image);
 int asb_drm_export_fence(struct asb_drm_bridge *bridge, uint64_t value);
@@ -50,6 +51,8 @@ int asb_drm_fence_sync_file(struct asb_drm_bridge *bridge, int fence_fd,
 bool asb_drm_buffer_set_fence(struct asb_drm_buffer *buffer, int fd, bool write);
 bool asb_drm_buffer_wait(struct asb_drm_buffer *buffer, bool write);
 bool asb_drm_dma_buf_set_fence(int dma_buf_fd, int sync_fd, bool write);
+#define ASB_DRM_SUBMIT_TIMEOUT_NS UINT64_C(2000000000)
+bool asb_drm_wait_sync_file(int fd, uint64_t timeout_ns);
 bool asb_drm_dma_buf_wait(int dma_buf_fd, bool write);
 
 #ifdef __cplusplus

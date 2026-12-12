@@ -103,6 +103,10 @@ vlVaRemoveDpbSurface(vlVaSurface *surf, VASurfaceID id)
 void
 vlVaDestroySurface(vlVaDriver *drv, vlVaSurface *surf)
 {
+   if (surf->decode_buffer)
+      surf->decode_buffer->destroy(surf->decode_buffer);
+   if (surf->export_buffer)
+      surf->export_buffer->destroy(surf->export_buffer);
    if (surf->buffer)
       surf->buffer->destroy(surf->buffer);
    if (surf->pipe_fence)
@@ -267,11 +271,22 @@ vlVaUnlockSurface(VADriverContextP ctx, VASurfaceID surface)
    return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
+bool
+vlVaSupportsMain10NV12(struct pipe_screen *screen, enum pipe_video_profile profile,
+                       enum pipe_video_entrypoint entrypoint)
+{
+   return entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM &&
+          profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_10 &&
+          screen->get_video_param(screen, profile, entrypoint, PIPE_VIDEO_CAP_DEC_PLANAR_OUTPUT) == PIPE_FORMAT_NV12 &&
+          screen->is_video_format_supported(screen, PIPE_FORMAT_P010, profile, entrypoint);
+}
+
 static void
 vlVaAddSurfaceFormat(struct pipe_screen *screen, vlVaConfig *config,
                      enum pipe_format format, VASurfaceAttrib *attrib, int *i)
 {
-   if (!screen->is_video_format_supported(screen, format, config->profile, config->entrypoint))
+   if (!screen->is_video_format_supported(screen, format, config->profile, config->entrypoint) &&
+       !(format == PIPE_FORMAT_NV12 && vlVaSupportsMain10NV12(screen, config->profile, config->entrypoint)))
       return;
 
    attrib[*i].type = VASurfaceAttribPixelFormat;
@@ -349,9 +364,12 @@ vlVaQuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config_id,
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_UYVY, attribs, &i);
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_YUYV, attribs, &i);
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_Y8_U8_V8_440_UNORM, attribs, &i);
+   vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_Y210, attribs, &i);
 
    /* VA_RT_FORMAT_YUV444 */
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_Y8_U8_V8_444_UNORM, attribs, &i);
+   vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_AYUV, attribs, &i);
+   vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_Y410, attribs, &i);
 
    /* VA_RT_FORMAT_RGBP */
    vlVaAddSurfaceFormat(pscreen, config, PIPE_FORMAT_R8_G8_B8_UNORM, attribs, &i);
@@ -594,15 +612,13 @@ surface_from_prime(VADriverContextP ctx, vlVaSurface *surface,
    pscreen = VL_VA_PSCREEN(ctx);
    drv = VL_VA_DRIVER(ctx);
 
-   if (!desc || desc->num_layers >= 4 ||desc->num_objects == 0)
+   if (!desc || desc->num_layers < 1 || desc->num_layers > VL_NUM_COMPONENTS ||
+       desc->num_objects < 1 || desc->num_objects > ARRAY_SIZE(desc->objects))
       return VA_STATUS_ERROR_INVALID_PARAMETER;
 
-   if (surface->templat.width != desc->width ||
-       surface->templat.height != desc->height ||
-       desc->num_layers < 1)
-      return VA_STATUS_ERROR_INVALID_PARAMETER;
-
-   if (desc->num_layers > VL_NUM_COMPONENTS)
+   if (surface->templat.width > desc->width ||
+       surface->templat.height > desc->height ||
+       desc->height > UINT16_MAX)
       return VA_STATUS_ERROR_INVALID_PARAMETER;
 
    input_planes = 0;
@@ -685,7 +701,9 @@ surface_from_prime(VADriverContextP ctx, vlVaSurface *surface,
       }
    }
 
-   surface->buffer = vl_video_buffer_create_ex2(drv->pipe, templat, resources);
+   surface->templat.width = desc->width;
+   surface->templat.height = desc->height;
+   surface->buffer = vl_video_buffer_create_ex2(drv->pipe, &surface->templat, resources);
    if (!surface->buffer) {
       result = VA_STATUS_ERROR_ALLOCATION_FAILED;
       goto fail;
@@ -803,7 +821,7 @@ vlVaGetSurfaceBuffer(vlVaDriver *drv, vlVaSurface *surface)
 {
    if (!surface)
       return NULL;
-   if (surface->buffer)
+   if (surface->buffer || surface->is_dpb)
       return surface->buffer;
    vlVaHandleSurfaceAllocate(drv, surface, &surface->templat, NULL, 0);
    return surface->buffer;
@@ -814,6 +832,30 @@ vlVaSurfaceFlush(vlVaDriver *drv, vlVaSurface *surf)
 {
    drv->pipe->flush(drv->pipe, &surf->pipe_fence,
                     drv->has_external_handles ? 0 : PIPE_FLUSH_ASYNC);
+}
+
+VAStatus
+vlVaConvertSurface(vlVaDriver *drv, vlVaSurface *surf)
+{
+   struct pipe_video_buffer *src = surf->decode_buffer ? surf->decode_buffer : surf->buffer;
+   struct pipe_video_buffer *dst = surf->export_buffer ? surf->export_buffer : surf->buffer;
+   struct u_rect area = { .x1 = dst->width, .y1 = dst->height };
+   struct pipe_vpp_desc param = {
+      .base = {
+         .out_fence = &surf->fence,
+      },
+      .src_region = area,
+      .dst_region = area,
+      .in_color_range = PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_REDUCED,
+      .out_color_range = PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_REDUCED,
+      .in_matrix_coefficients = PIPE_VIDEO_VPP_MCF_BT709,
+      .out_matrix_coefficients = PIPE_VIDEO_VPP_MCF_BT709,
+   };
+   struct pipe_screen *screen = drv->pipe->screen;
+   screen->fence_reference(screen, &param.base.in_fence, surf->fence);
+   VAStatus status = vlVaPostProc(drv, NULL, src, dst, &param);
+   screen->fence_reference(screen, &param.base.in_fence, NULL);
+   return status;
 }
 
 static void
@@ -841,7 +883,7 @@ vlVaSwitchToProtectedContext(vlVaDriver *drv)
 }
 
 static int
-rt_format_to_fourcc(uint32_t format)
+rt_format_to_fourcc(struct pipe_screen *screen, uint32_t format)
 {
    switch (format) {
    case VA_RT_FORMAT_YUV420:
@@ -852,8 +894,17 @@ rt_format_to_fourcc(uint32_t format)
       return VA_FOURCC_P012;
    case VA_RT_FORMAT_YUV422:
       return VA_FOURCC_YUY2;
+   case VA_RT_FORMAT_YUV422_10:
+      return VA_FOURCC_Y210;
    case VA_RT_FORMAT_YUV444:
+      if (!screen->is_video_format_supported(screen, PIPE_FORMAT_Y8_U8_V8_444_UNORM,
+                                             PIPE_VIDEO_PROFILE_HEVC_MAIN_444, PIPE_VIDEO_ENTRYPOINT_BITSTREAM) &&
+          screen->is_video_format_supported(screen, PIPE_FORMAT_AYUV,
+                                            PIPE_VIDEO_PROFILE_HEVC_MAIN_444, PIPE_VIDEO_ENTRYPOINT_BITSTREAM))
+         return VA_FOURCC('X','Y','U','V');
       return VA_FOURCC_444P;
+   case VA_RT_FORMAT_YUV444_10:
+      return VA_FOURCC_Y410;
    case VA_RT_FORMAT_YUV400:
       return VA_FOURCC_Y800;
    case VA_RT_FORMAT_RGBP:
@@ -861,6 +912,11 @@ rt_format_to_fourcc(uint32_t format)
    case VA_RT_FORMAT_RGB32:
       return VA_FOURCC_ARGB;
    case VA_RT_FORMAT_RGB32_10:
+      if (!screen->is_video_format_supported(screen, PIPE_FORMAT_B10G10R10X2_UNORM,
+                                             PIPE_VIDEO_PROFILE_UNKNOWN, PIPE_VIDEO_ENTRYPOINT_PROCESSING) &&
+          screen->is_video_format_supported(screen, PIPE_FORMAT_R10G10B10A2_UNORM,
+                                            PIPE_VIDEO_PROFILE_UNKNOWN, PIPE_VIDEO_ENTRYPOINT_PROCESSING))
+         return VA_FOURCC_A2B10G10R10;
       return VA_FOURCC_X2R10G10B10;
    default:
       return 0;
@@ -923,7 +979,7 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
    if (protected)
       vlVaSwitchToProtectedContext(drv);
 
-   expected_fourcc = rt_format_to_fourcc(format);
+   expected_fourcc = rt_format_to_fourcc(pscreen, format);
    if (!expected_fourcc)
       return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
@@ -1133,6 +1189,44 @@ no_res:
 }
 
 #ifndef _WIN32
+static VAStatus
+vlVaPreparePlanarExport(vlVaDriver *drv, vlVaSurface *surf)
+{
+   if (surf->export_buffer || !surf->ctx || surf->ctx->templat.entrypoint != PIPE_VIDEO_ENTRYPOINT_BITSTREAM)
+      return VA_STATUS_SUCCESS;
+
+   enum pipe_video_profile profile = surf->ctx->templat.profile;
+   switch (surf->buffer->buffer_format) {
+   case PIPE_FORMAT_YUYV:
+      profile = PIPE_VIDEO_PROFILE_HEVC_MAIN_422;
+      break;
+   case PIPE_FORMAT_Y210:
+   case PIPE_FORMAT_AYUV:
+   case PIPE_FORMAT_Y410:
+      break;
+   default:
+      return VA_STATUS_SUCCESS;
+   }
+
+   struct pipe_screen *screen = drv->pipe->screen;
+   enum pipe_format format = screen->get_video_param(screen, profile, PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
+                                                     PIPE_VIDEO_CAP_DEC_PLANAR_OUTPUT);
+   if (format != PIPE_FORMAT_NV12 && format != PIPE_FORMAT_P010)
+      return VA_STATUS_SUCCESS;
+   struct pipe_video_buffer templ = surf->templat;
+   templ.buffer_format = format;
+   templ.bind |= PIPE_BIND_SHARED;
+   surf->export_buffer = drv->pipe->create_video_buffer(drv->pipe, &templ);
+   if (!surf->export_buffer)
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   VAStatus status = vlVaConvertSurface(drv, surf);
+   if (status != VA_STATUS_SUCCESS) {
+      surf->export_buffer->destroy(surf->export_buffer);
+      surf->export_buffer = NULL;
+   }
+   return status;
+}
+
 static uint32_t pipe_format_to_drm_format(enum pipe_format format)
 {
    switch (format) {
@@ -1141,8 +1235,10 @@ static uint32_t pipe_format_to_drm_format(enum pipe_format format)
    case PIPE_FORMAT_R8G8_UNORM:
       return DRM_FORMAT_GR88;
    case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_X6R10_UNORM:
       return DRM_FORMAT_R16;
    case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_X6R10X6G10_UNORM:
       return DRM_FORMAT_GR1616;
    case PIPE_FORMAT_B8G8R8A8_UNORM:
       return DRM_FORMAT_ARGB8888;
@@ -1187,10 +1283,13 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
 {
    vlVaDriver *drv;
    vlVaSurface *surf;
-   struct pipe_surface *surfaces;
+   struct pipe_resource *resources[VL_MAX_SURFACES] = {0};
    struct pipe_screen *screen;
    VAStatus ret;
    unsigned int usage;
+
+   if (!descriptor)
+      return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 #ifdef _WIN32
    if ((mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_NTHANDLE)
@@ -1222,7 +1321,25 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
       return VA_STATUS_ERROR_INVALID_SURFACE;
    }
 
-   surfaces = surf->buffer->get_surfaces(surf->buffer);
+   struct pipe_video_buffer *buffer = surf->buffer;
+#ifndef _WIN32
+   if ((flags & VA_EXPORT_SURFACE_READ_ONLY) && !(flags & VA_EXPORT_SURFACE_WRITE_ONLY) &&
+       (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && !(flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) &&
+       !(surf->templat.bind & PIPE_BIND_PROTECTED)) {
+      ret = vlVaPreparePlanarExport(drv, surf);
+      if (ret != VA_STATUS_SUCCESS) {
+         mtx_unlock(&drv->mutex);
+         return ret;
+      }
+      if (surf->export_buffer)
+         buffer = surf->export_buffer;
+   }
+#endif
+   buffer->get_resources(buffer, resources);
+   if (!resources[0]) {
+      mtx_unlock(&drv->mutex);
+      return VA_STATUS_ERROR_INVALID_SURFACE;
+   }
 
    usage = 0;
    if (flags & VA_EXPORT_SURFACE_WRITE_ONLY)
@@ -1231,7 +1348,7 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
 #ifdef _WIN32
    struct winsys_handle whandle;
    memset(&whandle, 0, sizeof(struct winsys_handle));
-   struct pipe_resource *resource = surfaces[0].texture;
+   struct pipe_resource *resource = resources[0];
 
    if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_NTHANDLE)
       whandle.type = WINSYS_HANDLE_TYPE_FD;
@@ -1251,20 +1368,18 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
 
 #else
    VADRMPRIMESurfaceDescriptor *desc = descriptor;
-   desc->fourcc = PipeFormatToVaFourcc(surf->buffer->buffer_format);
+   desc->fourcc = PipeFormatToVaFourcc(buffer->buffer_format);
    desc->width = surf->templat.width;
    desc->height = surf->templat.height;
    desc->num_objects = 0;
 
    for (p = 0; p < ARRAY_SIZE(desc->objects); p++) {
       struct winsys_handle whandle;
-      struct pipe_resource *resource;
+      struct pipe_resource *resource = resources[p];
       uint32_t drm_format;
 
-      if (!surfaces[p].texture)
+      if (!resource)
          break;
-
-      resource = surfaces[p].texture;
 
       drm_format = pipe_format_to_drm_format(resource->format);
       if (drm_format == DRM_FORMAT_INVALID) {
@@ -1315,7 +1430,7 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
    }
 
    if (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) {
-      uint32_t drm_format = pipe_format_to_drm_format(surf->buffer->buffer_format);
+      uint32_t drm_format = pipe_format_to_drm_format(buffer->buffer_format);
       if (drm_format == DRM_FORMAT_INVALID) {
          ret = VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
          goto fail;
@@ -1326,6 +1441,10 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
       desc->layers[0].num_planes = p;
    } else {
       desc->num_layers = p;
+      if (p > 1) {
+         desc->width = resources[0]->width0;
+         desc->height = resources[0]->height0;
+      }
    }
 
 #if VA_CHECK_VERSION(1, 21, 0)

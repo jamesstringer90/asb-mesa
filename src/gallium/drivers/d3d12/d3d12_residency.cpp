@@ -163,13 +163,9 @@ gather_base_bos(struct d3d12_screen *screen, set *base_bo_set, struct d3d12_bo *
 void
 d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *batch)
 {
-   d3d12_memory_info mem_info;
-   screen->get_memory_info(screen, &mem_info);
-
-   uint64_t completed_fence_value = screen->fence->GetCompletedValue();
+   d3d12_memory_info mem_info = {};
    uint64_t pending_fence_value = screen->fence_value + 1;
    int64_t current_time = os_time_get();
-   int64_t grace_period = get_eviction_grace_period(&mem_info);
 
    /* Gather base bos for the batch */
    uint64_t size_to_make_resident = 0;
@@ -181,7 +177,18 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
       gather_base_bos(screen, base_bo_set, (struct d3d12_bo *)entry->key, size_to_make_resident, pending_fence_value, current_time);
 
    /* Now that bos referenced by this batch are moved to the end of the LRU, trim it */
-   evict_aged_allocations(screen, completed_fence_value, current_time, grace_period);
+   if (!list_is_empty(&screen->residency_list) &&
+       (base_bo_set->entries ||
+        current_time - screen->last_residency_trim >= eviction_grace_period_microseconds_min)) {
+      const auto *oldest = list_first_entry(&screen->residency_list,
+                                            struct d3d12_bo, residency_list_entry);
+      if (current_time - oldest->last_used_timestamp > eviction_grace_period_microseconds_min) {
+         screen->get_memory_info(screen, &mem_info);
+         evict_aged_allocations(screen, screen->fence->GetCompletedValue(), current_time,
+                                get_eviction_grace_period(&mem_info));
+         screen->last_residency_trim = current_time;
+      }
+   }
 
    /* If there's nothing needing to be made newly resident, we're done once we've trimmed */
    if (base_bo_set->entries == 0) {

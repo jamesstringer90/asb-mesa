@@ -38,6 +38,42 @@
 
 #include "util/u_handle_table.h"
 
+static unsigned
+encoder_rate_controls(struct pipe_screen *screen, enum pipe_video_profile profile)
+{
+   unsigned modes = screen->get_video_param(screen, profile, PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                            PIPE_VIDEO_CAP_ENC_RATE_CONTROL_MODES);
+   if (!modes) {
+      unsigned legacy = VA_RC_CQP | VA_RC_CBR | VA_RC_VBR;
+      if (screen->get_video_param(screen, profile, PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                  PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR))
+         legacy |= VA_RC_QVBR;
+      return legacy;
+   }
+
+   unsigned result = 0;
+   if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT))
+      result |= VA_RC_CBR;
+   if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE))
+      result |= VA_RC_VBR;
+   if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE))
+      result |= VA_RC_CQP;
+   if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_QUALITY_VARIABLE))
+      result |= VA_RC_QVBR;
+   return result;
+}
+
+static unsigned
+encoder_packed_headers(enum pipe_video_profile profile)
+{
+   switch (u_reduce_video_profile(profile)) {
+   case PIPE_VIDEO_FORMAT_MPEG4_AVC: return ENC_PACKED_HEADERS_H264;
+   case PIPE_VIDEO_FORMAT_HEVC: return ENC_PACKED_HEADERS_HEVC;
+   case PIPE_VIDEO_FORMAT_AV1: return ENC_PACKED_HEADERS_AV1;
+   default: return VA_ENC_PACKED_HEADER_NONE;
+   }
+}
+
 VAStatus
 vlVaQueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_profiles)
 {
@@ -118,6 +154,7 @@ static unsigned int get_screen_supported_va_rt_formats(struct pipe_screen *pscre
    if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_NV12,
                                           profile,
                                           entrypoint) ||
+       vlVaSupportsMain10NV12(pscreen, profile, entrypoint) ||
        pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_YV12,
                                           profile,
                                           entrypoint) ||
@@ -146,6 +183,9 @@ static unsigned int get_screen_supported_va_rt_formats(struct pipe_screen *pscre
 
    if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_Y8_U8_V8_444_UNORM,
                                           profile,
+                                          entrypoint) ||
+       pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_AYUV,
+                                          profile,
                                           entrypoint))
       supported_rt_formats |= VA_RT_FORMAT_YUV444;
 
@@ -156,6 +196,12 @@ static unsigned int get_screen_supported_va_rt_formats(struct pipe_screen *pscre
                                           profile,
                                           entrypoint))
       supported_rt_formats |= VA_RT_FORMAT_YUV422;
+
+   if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_Y210, profile, entrypoint))
+      supported_rt_formats |= VA_RT_FORMAT_YUV422_10;
+
+   if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_Y410, profile, entrypoint))
+      supported_rt_formats |= VA_RT_FORMAT_YUV444_10;
 
    if (pscreen->is_video_format_supported(pscreen, PIPE_FORMAT_R8G8B8A8_UNORM,
                                           profile,
@@ -270,17 +316,8 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
                                                        PIPE_VIDEO_ENTRYPOINT_ENCODE);
             break;
          case VAConfigAttribRateControl:
-         {
-            /* Legacy behavior reports these three modes for all drivers */
-            value = VA_RC_CQP | VA_RC_CBR | VA_RC_VBR;
-
-            /* Check for optional mode QVBR */
-            int supports_qvbr = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
-                                             PIPE_VIDEO_ENTRYPOINT_ENCODE,
-                                             PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR);
-            if (supports_qvbr > 0)
-               value |= VA_RC_QVBR;
-         } break;
+            value = encoder_rate_controls(pscreen, ProfileToPipe(profile));
+            break;
          case VAConfigAttribEncRateControlExt:
             value = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
                                              PIPE_VIDEO_ENTRYPOINT_ENCODE,
@@ -292,14 +329,7 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
             }
             break;
          case VAConfigAttribEncPackedHeaders:
-            value = VA_ENC_PACKED_HEADER_NONE;
-            if ((u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_MPEG4_AVC))
-               value |= ENC_PACKED_HEADERS_H264;
-            else if ((u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_HEVC))
-               value |= ENC_PACKED_HEADERS_HEVC;
-            else if (u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_AV1)
-               value |= ENC_PACKED_HEADERS_AV1;
-
+            value = encoder_packed_headers(ProfileToPipe(profile));
             break;
          case VAConfigAttribEncMaxSlices:
          {
@@ -701,6 +731,13 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
    }
 
    config->profile = p;
+   unsigned rate_controls = 0;
+   if (config->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
+      rate_controls = encoder_rate_controls(pscreen, p);
+      if (!(rate_controls & VA_RC_CQP))
+         config->rc = rate_controls & VA_RC_VBR ? PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE :
+                                                  PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+   }
    supported_rt_formats = get_screen_supported_va_rt_formats(pscreen,
                                                              config->profile,
                                                              config->entrypoint);
@@ -711,16 +748,17 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
          return VA_STATUS_ERROR_INVALID_VALUE;
       }
       if (attrib_list[i].type == VAConfigAttribRateControl) {
+         if (!(rate_controls & attrib_list[i].value)) {
+            FREE(config);
+            return VA_STATUS_ERROR_INVALID_VALUE;
+         }
          if (attrib_list[i].value == VA_RC_CBR)
             config->rc = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
          else if (attrib_list[i].value == VA_RC_VBR)
             config->rc = PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE;
          else if (attrib_list[i].value == VA_RC_CQP)
             config->rc = PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
-         else if (attrib_list[i].value == VA_RC_QVBR &&
-                     (pscreen->get_video_param(pscreen, ProfileToPipe(profile),
-                        PIPE_VIDEO_ENTRYPOINT_ENCODE,
-                        PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR) > 0))
+         else if (attrib_list[i].value == VA_RC_QVBR)
             config->rc = PIPE_H2645_ENC_RATE_CONTROL_METHOD_QUALITY_VARIABLE;
          else {
             FREE(config);
@@ -736,13 +774,7 @@ vlVaCreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoin
       if (attrib_list[i].type == VAConfigAttribEncPackedHeaders) {
          uint32_t attrib_value = attrib_list[i].value;
          if (config->entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE ||
-             (((attrib_value != 0)) &&
-              ((attrib_value & ENC_PACKED_HEADERS_H264) != attrib_value ||
-                  u_reduce_video_profile(ProfileToPipe(profile)) != PIPE_VIDEO_FORMAT_MPEG4_AVC) &&
-              ((attrib_value & ENC_PACKED_HEADERS_HEVC) != attrib_value ||
-                  u_reduce_video_profile(ProfileToPipe(profile)) != PIPE_VIDEO_FORMAT_HEVC) &&
-              ((attrib_value & ENC_PACKED_HEADERS_AV1) != attrib_value ||
-                  u_reduce_video_profile(ProfileToPipe(profile)) != PIPE_VIDEO_FORMAT_AV1))) {
+             (attrib_value & ~encoder_packed_headers(p))) {
             FREE(config);
             return VA_STATUS_ERROR_INVALID_VALUE;
          }

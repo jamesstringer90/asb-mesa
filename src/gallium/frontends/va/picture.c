@@ -122,12 +122,30 @@ vlVaBeginPicture(VADriverContextP ctx, VAContextID context_id, VASurfaceID rende
       surf->coded_buf = NULL;
    }
 
+   if (surf->buffer->buffer_format == PIPE_FORMAT_NV12 &&
+       vlVaSupportsMain10NV12(drv->pipe->screen, context->templat.profile, context->templat.entrypoint)) {
+      if (!surf->decode_buffer) {
+         struct pipe_video_buffer templ = surf->templat;
+         templ.buffer_format = PIPE_FORMAT_P010;
+         templ.bind &= ~(PIPE_BIND_SHARED | PIPE_BIND_LINEAR);
+         surf->decode_buffer = drv->pipe->create_video_buffer(drv->pipe, &templ);
+         if (!surf->decode_buffer) {
+            mtx_unlock(&drv->mutex);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+         }
+      }
+   } else if (surf->decode_buffer && context->templat.entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE) {
+      surf->decode_buffer->destroy(surf->decode_buffer);
+      surf->decode_buffer = NULL;
+   }
+
    /* Encode only reads from the surface and doesn't set surface fence. */
    if (context->templat.entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE)
       vlVaSetSurfaceContext(drv, surf, context);
 
    context->target_id = render_target;
-   context->target = surf->buffer;
+   context->target = surf->decode_buffer && context->templat.entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM ?
+                     surf->decode_buffer : surf->buffer;
 
    if (context->templat.entrypoint != PIPE_VIDEO_ENTRYPOINT_ENCODE)
       context->needs_begin_frame = true;
@@ -173,7 +191,7 @@ vlVaGetReferenceFrame(vlVaDriver *drv, VASurfaceID surface_id,
 {
    vlVaSurface *surf = handle_table_get(drv->htab, surface_id);
    if (surf)
-      *ref_frame = vlVaGetSurfaceBuffer(drv, surf);
+      *ref_frame = surf->decode_buffer ? surf->decode_buffer : vlVaGetSurfaceBuffer(drv, surf);
    else
       *ref_frame = NULL;
 }
@@ -428,6 +446,13 @@ vlVaEndPicture(VADriverContextP ctx, VAContextID context_id)
 
 
    if (context->decoder->entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM) {
+      if (surf->decode_buffer || surf->export_buffer) {
+         VAStatus ret = vlVaConvertSurface(drv, surf);
+         if (ret != VA_STATUS_SUCCESS) {
+            mtx_unlock(&drv->mutex);
+            return ret;
+         }
+      }
       if (context->proc.dst_surface) {
          if (!context->decoder->process_frame ||
              context->decoder->process_frame(context->decoder, context->target, &context->proc.vpp) != 0) {

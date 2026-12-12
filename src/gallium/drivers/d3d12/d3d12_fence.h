@@ -122,6 +122,12 @@ d3d12_fence_finish(struct d3d12_fence *fence, uint64_t timeout_ns);
 void
 d3d12_screen_fence_init(struct pipe_screen *pscreen);
 
+#ifdef HAVE_ASB_DRM
+void
+d3d12_create_fence_fd(struct pipe_context *pipe, struct pipe_fence_handle **out,
+                      int fd, enum pipe_fd_type type);
+#endif
+
 void
 d3d12_fence_wait_impl(struct d3d12_fence *fence, ID3D12CommandQueue *queue, uint64_t value);
 void

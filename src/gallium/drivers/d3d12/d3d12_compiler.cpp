@@ -24,6 +24,7 @@
 #include "d3d12_compiler.h"
 #include "d3d12_context.h"
 #include "d3d12_debug.h"
+#include "d3d12_resource.h"
 #include "d3d12_screen.h"
 #include "d3d12_nir_passes.h"
 #include "nir_to_dxil.h"
@@ -73,6 +74,46 @@ can_remove_dead_sampler(nir_variable *var, void *data)
    return glsl_type_is_sampler(base_type) && !glsl_type_is_bare_sampler(base_type);
 }
 
+#ifdef HAVE_ASB_DRM
+static bool
+lower_cropped_plane(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const auto *key = static_cast<const d3d12_shader_key *>(data);
+   if (tex->texture_index >= PIPE_MAX_SAMPLERS ||
+       !(key->cropped_planes & BITFIELD_BIT(tex->texture_index)) ||
+       tex->is_array || nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL))
+      return false;
+
+   const auto &height = key->plane_height[tex->texture_index];
+   if (tex->op == nir_texop_txs) {
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *rows = nir_imm_intN_t(b, height.visible, tex->def.bit_size);
+      nir_def *size = nir_vector_insert_imm(b, &tex->def, rows, 1);
+      nir_def_rewrite_uses_after(&tex->def, size);
+      return true;
+   }
+
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
+       tex->op != nir_texop_txb && tex->op != nir_texop_txd)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   for (unsigned i = 0; i < tex->num_srcs; ++i) {
+      const auto type = tex->src[i].src_type;
+      if (type != nir_tex_src_coord && type != nir_tex_src_ddx && type != nir_tex_src_ddy)
+         continue;
+      nir_src *src = &tex->src[i].src;
+      nir_def *y = nir_fmul_imm(b, nir_channel(b, src->ssa, 1),
+                               (float)height.visible / height.allocated);
+      if (type == nir_tex_src_coord)
+         y = nir_fmin(b, y, nir_imm_floatN_t(b, (height.visible - 0.5f) / height.allocated, y->bit_size));
+      nir_src_rewrite(src, nir_vector_insert_imm(b, src->ssa, y, 1));
+   }
+   return true;
+}
+#endif
+
 static struct d3d12_shader *
 compile_nir(struct d3d12_context *ctx, struct d3d12_shader_selector *sel,
             struct d3d12_shader_key *key, struct nir_shader *nir)
@@ -92,6 +133,10 @@ compile_nir(struct d3d12_context *ctx, struct d3d12_shader_selector *sel,
    sel->current = shader;
 
    NIR_PASS(_, nir, nir_lower_samplers);
+#ifdef HAVE_ASB_DRM
+   if (key->cropped_planes)
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_cropped_plane, nir_metadata_control_flow, key);
+#endif
    NIR_PASS(_, nir, dxil_nir_split_typed_samplers);
 
    NIR_PASS(_, nir, nir_opt_dce);
@@ -795,6 +840,13 @@ d3d12_compare_shader_keys(struct d3d12_selection_context* sel_ctx, const d3d12_s
    if (expect->n_texture_states != have->n_texture_states)
       return false;
 
+#ifdef HAVE_ASB_DRM
+   if (expect->cropped_planes != have->cropped_planes ||
+       (expect->cropped_planes && memcmp(expect->plane_height, have->plane_height,
+                                         sizeof(expect->plane_height))))
+      return false;
+#endif
+
    if (expect->n_images != have->n_images)
       return false;
 
@@ -876,6 +928,10 @@ d3d12_shader_key_hash(const d3d12_shader_key *key)
    }
 
    hash += key->n_texture_states;
+#ifdef HAVE_ASB_DRM
+   if (key->cropped_planes)
+      hash = _mesa_hash_data_with_seed(key->plane_height, sizeof(key->plane_height), hash);
+#endif
    hash += key->n_images;
    return hash;
 }
@@ -1035,6 +1091,24 @@ d3d12_fill_shader_key(struct d3d12_selection_context *sel_ctx,
       else
          key->ds.tcs_vertices_out = 32;
    }
+
+#ifdef HAVE_ASB_DRM
+   for (unsigned i = 0; i < sel_ctx->ctx->num_sampler_views[stage]; ++i) {
+      const auto *view = sel_ctx->ctx->sampler_views[stage][i];
+      if (!view || !view->texture)
+         continue;
+      const auto *res = d3d12_resource(view->texture);
+      if ((res->overall_format != PIPE_FORMAT_NV12 && res->overall_format != PIPE_FORMAT_P010) ||
+          !res->bo->asb_buffer)
+         continue;
+      unsigned height = res->bo->asb_height >> res->plane_slice;
+      if (height > view->texture->height0) {
+         key->cropped_planes |= BITFIELD_BIT(i);
+         key->plane_height[i].visible = view->texture->height0;
+         key->plane_height[i].allocated = height;
+      }
+   }
+#endif
 
    if (sel->samples_int_textures) {
       key->samples_int_textures = sel->samples_int_textures;

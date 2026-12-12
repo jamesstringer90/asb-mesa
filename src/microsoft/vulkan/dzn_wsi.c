@@ -215,6 +215,12 @@ dzn_wsi_init(struct dzn_physical_device *physical_device)
       physical_device->wsi_device.drm_info.hasRender = true;
       physical_device->wsi_device.drm_info.renderMajor = major(physical_device->asb_render_device);
       physical_device->wsi_device.drm_info.renderMinor = minor(physical_device->asb_render_device);
+      dev_t primary;
+      if (asb_drm_primary_node(physical_device->asb_render_device, &primary)) {
+         physical_device->wsi_device.drm_info.hasPrimary = true;
+         physical_device->wsi_device.drm_info.primaryMajor = major(primary);
+         physical_device->wsi_device.drm_info.primaryMinor = minor(primary);
+      }
    }
 #endif
    physical_device->vk.wsi_device = &physical_device->wsi_device;

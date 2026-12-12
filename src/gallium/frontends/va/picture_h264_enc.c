@@ -180,7 +180,8 @@ static uint8_t
 vlVaDpbIndex(vlVaContext *context, VASurfaceID id)
 {
    for (uint8_t i = 0; i < context->desc.h264enc.dpb_size; i++) {
-      if (context->desc.h264enc.dpb[i].id == id)
+      if (context->desc.h264enc.dpb[i].id == id && !context->desc.h264enc.dpb[i].evict &&
+          i != context->desc.h264enc.dpb_curr_pic)
          return i;
    }
    return PIPE_H2645_LIST_REF_INVALID_ENTRY;
@@ -234,8 +235,12 @@ vlVaHandleVAEncSliceParameterBufferTypeH264(vlVaDriver *drv, vlVaContext *contex
    }
 
    if (h264->slice_type != PIPE_H264_SLICE_TYPE_I && h264->slice_type != PIPE_H264_SLICE_TYPE_SI) {
-      for (int i = 0; i < 32; i++) {
-         if (h264->RefPicList0[i].picture_id != VA_INVALID_ID) {
+      unsigned l0 = context->desc.h264enc.num_ref_idx_l0_active_minus1 + 1;
+      unsigned l1 = h264->slice_type == PIPE_H264_SLICE_TYPE_B ? context->desc.h264enc.num_ref_idx_l1_active_minus1 + 1 : 0;
+      if (l0 > ARRAY_SIZE(h264->RefPicList0) || l1 > ARRAY_SIZE(h264->RefPicList1))
+         return VA_STATUS_ERROR_INVALID_PARAMETER;
+      for (unsigned i = 0; i < MAX2(l0, l1); i++) {
+         if (i < l0) {
             context->desc.h264enc.ref_list0[i] = vlVaDpbIndex(context, h264->RefPicList0[i].picture_id);
             if (context->desc.h264enc.ref_list0[i] == PIPE_H2645_LIST_REF_INVALID_ENTRY)
                return VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -244,7 +249,7 @@ vlVaHandleVAEncSliceParameterBufferTypeH264(vlVaDriver *drv, vlVaContext *contex
                                     UINT_TO_PTR(h264->RefPicList0[i].picture_id + 1)));
             context->desc.h264enc.l0_is_long_term[i] = h264->RefPicList0[i].flags & VA_PICTURE_H264_LONG_TERM_REFERENCE;
          }
-         if (h264->RefPicList1[i].picture_id != VA_INVALID_ID && h264->slice_type == PIPE_H264_SLICE_TYPE_B) {
+         if (i < l1) {
             context->desc.h264enc.ref_list1[i] = vlVaDpbIndex(context, h264->RefPicList1[i].picture_id);
             if (context->desc.h264enc.ref_list1[i] == PIPE_H2645_LIST_REF_INVALID_ENTRY)
                return VA_STATUS_ERROR_INVALID_PARAMETER;

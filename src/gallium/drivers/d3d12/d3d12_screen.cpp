@@ -448,8 +448,10 @@ d3d12_init_screen_caps(struct d3d12_screen *screen)
    caps->max_texture_lod_bias = 15.99f;
    caps->packed_uniforms = true;
 #ifdef HAVE_ASB_DRM
-   if (screen->asb_bridge)
+   if (screen->asb_bridge) {
       caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+      caps->native_fence_fd = true;
+   }
 #endif
 }
 
@@ -969,6 +971,10 @@ create_device(util_dl_library *d3d12_mod, IUnknown *adapter, ID3D12DeviceFactory
 static bool
 can_attribute_at_vertex(struct d3d12_screen *screen)
 {
+#ifdef HAVE_ASB_DRM
+   if (screen->is_asb_metal)
+      return false;
+#endif
    return (screen->vendor_id == HW_VENDOR_MICROSOFT && screen->is_software) ||
           screen->opts3.BarycentricsSupported;
 }
@@ -1321,6 +1327,13 @@ static int d3d12_fence_wait_multiple(struct pipe_screen *screen,
 
    assert(screen);
    assert(fences);
+
+#ifdef HAVE_ASB_DRM
+   for (unsigned i = 0; i < num_fences; ++i) {
+      if (!d3d12_fence(fences[i])->cmdqueue_fence)
+         return -1;
+   }
+#endif
 
    if (wait_all) {
       bool all_completed = true;
@@ -1817,6 +1830,7 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
          int fence_fd = (int)(intptr_t)shared_fence;
          screen->asb_bridge = asb_drm_bridge_create(asb_fd, luid, fence_fd);
          close(fence_fd);
+         screen->is_asb_metal = screen->asb_bridge && screen->vendor_id == HW_VENDOR_MICROSOFT && screen->device_id == 0x008e;
       }
    }
 #endif

@@ -57,7 +57,7 @@
 #define VL_VA_DRIVER(ctx) ((vlVaDriver *)ctx->pDriverData)
 #define VL_VA_PSCREEN(ctx) (VL_VA_DRIVER(ctx)->vscreen->pscreen)
 
-#define VL_VA_MAX_IMAGE_FORMATS 23
+#define VL_VA_MAX_IMAGE_FORMATS 26
 #define VL_VA_ENC_GOP_COEFF 16
 
 #define UINT_TO_PTR(x) ((void*)(uintptr_t)(x))
@@ -139,6 +139,12 @@ VaFourccToPipeFormat(unsigned format)
       return PIPE_FORMAT_YUYV;
    case VA_FOURCC('U','Y','V','Y'):
       return PIPE_FORMAT_UYVY;
+   case VA_FOURCC_Y210:
+      return PIPE_FORMAT_Y210;
+   case VA_FOURCC('X','Y','U','V'):
+      return PIPE_FORMAT_AYUV;
+   case VA_FOURCC_Y410:
+      return PIPE_FORMAT_Y410;
    case VA_FOURCC('B','G','R','A'):
       return PIPE_FORMAT_B8G8R8A8_UNORM;
    case VA_FOURCC('A','R','G','B'):
@@ -193,6 +199,12 @@ PipeFormatToVaFourcc(enum pipe_format p_format)
       return VA_FOURCC('U','Y','V','Y');
    case PIPE_FORMAT_YUYV:
       return VA_FOURCC('Y','U','Y','2');
+   case PIPE_FORMAT_Y210:
+      return VA_FOURCC_Y210;
+   case PIPE_FORMAT_AYUV:
+      return VA_FOURCC('X','Y','U','V');
+   case PIPE_FORMAT_Y410:
+      return VA_FOURCC_Y410;
    case PIPE_FORMAT_B8G8R8A8_UNORM:
       return VA_FOURCC('B','G','R','A');
    case PIPE_FORMAT_R8G8B8A8_UNORM:
@@ -257,6 +269,12 @@ PipeToProfile(enum pipe_video_profile profile)
       return VAProfileHEVCMain;
    case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
       return VAProfileHEVCMain10;
+   case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+      return VAProfileHEVCMain422_10;
+   case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+      return VAProfileHEVCMain444;
+   case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
+      return VAProfileHEVCMain444_10;
    case PIPE_VIDEO_PROFILE_JPEG_BASELINE:
       return VAProfileJPEGBaseline;
    case PIPE_VIDEO_PROFILE_VP9_PROFILE0:
@@ -277,10 +295,7 @@ PipeToProfile(enum pipe_video_profile profile)
    case PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE:
    case PIPE_VIDEO_PROFILE_HEVC_MAIN_12:
    case PIPE_VIDEO_PROFILE_HEVC_MAIN_STILL:
-   case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
-   case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
    case PIPE_VIDEO_PROFILE_HEVC_MAIN_422:
-   case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
    case PIPE_VIDEO_PROFILE_UNKNOWN:
       return VAProfileNone;
    default:
@@ -317,6 +332,12 @@ ProfileToPipe(VAProfile profile)
       return PIPE_VIDEO_PROFILE_HEVC_MAIN;
    case VAProfileHEVCMain10:
       return PIPE_VIDEO_PROFILE_HEVC_MAIN_10;
+   case VAProfileHEVCMain422_10:
+      return PIPE_VIDEO_PROFILE_HEVC_MAIN10_422;
+   case VAProfileHEVCMain444:
+      return PIPE_VIDEO_PROFILE_HEVC_MAIN_444;
+   case VAProfileHEVCMain444_10:
+      return PIPE_VIDEO_PROFILE_HEVC_MAIN10_444;
    case VAProfileJPEGBaseline:
       return PIPE_VIDEO_PROFILE_JPEG_BASELINE;
    case VAProfileVP9Profile0:
@@ -431,6 +452,7 @@ typedef struct {
 
 typedef struct vlVaSurface {
    struct pipe_video_buffer templat, *buffer;
+   struct pipe_video_buffer *decode_buffer, *export_buffer;
    struct util_dynarray subpics; /* vlVaSubpicture */
    vlVaContext *ctx;
    vlVaBuffer *coded_buf;
@@ -562,6 +584,9 @@ MESAPROC VAStatus vlVaHandleVAProcPipelineParameterBufferType(vlVaDriver *drv, v
 VAStatus vlVaHandleSurfaceAllocate(vlVaDriver *drv, vlVaSurface *surface, struct pipe_video_buffer *templat,
                                    const uint64_t *modifiers, unsigned int modifiers_count);
 struct pipe_video_buffer *vlVaGetSurfaceBuffer(vlVaDriver *drv, vlVaSurface *surface);
+bool vlVaSupportsMain10NV12(struct pipe_screen *screen, enum pipe_video_profile profile,
+                           enum pipe_video_entrypoint entrypoint);
+VAStatus vlVaConvertSurface(vlVaDriver *drv, vlVaSurface *surf);
 void vlVaSurfaceFlush(vlVaDriver *drv, vlVaSurface *surf);
 void vlVaAddRawHeader(struct util_dynarray *headers, uint8_t type, uint32_t size, uint8_t *buf,
                       bool is_slice, uint32_t emulation_bytes_start);
@@ -625,7 +650,7 @@ MESAPROC void vlVaHandleSliceParameterBufferH264(vlVaContext *context, vlVaBuffe
 #define __U_STUB__
 #endif
 #include "util/u_stub.h"
-MESAPROC void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *buf) TAILV;
+MESAPROC VAStatus vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *buf) TAILV;
 MESAPROC void vlVaHandleIQMatrixBufferHEVC(vlVaContext *context, vlVaBuffer *buf) TAILV;
 MESAPROC void vlVaHandleSliceParameterBufferHEVC(vlVaContext *context, vlVaBuffer *buf) TAILV;
 MESAPROC void vlVaDecoderHEVCBitstreamHeader(vlVaContext *context, vlVaBuffer *buf) TAILV;

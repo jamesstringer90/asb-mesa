@@ -348,7 +348,24 @@ d3d12_end_batch(struct d3d12_context *ctx, struct d3d12_batch *batch)
       d3d12_suspend_queries(ctx);
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
 
-   if (FAILED(ctx->cmdlist->Close())) {
+#ifdef HAVE_ASB_DRM
+   if (ctx->in_fence_fd >= 0) {
+      if (ctx->has_commands &&
+          !asb_drm_wait_sync_file(ctx->in_fence_fd, ASB_DRM_SUBMIT_TIMEOUT_NS))
+         ctx->in_fence_failed = true;
+      close(ctx->in_fence_fd);
+      ctx->in_fence_fd = -1;
+   }
+#endif
+
+   HRESULT status = ctx->cmdlist->Close();
+#ifdef HAVE_ASB_DRM
+   if (ctx->in_fence_failed) {
+      batch->has_errors = true;
+      return;
+   }
+#endif
+   if (FAILED(status)) {
       debug_printf("D3D12: closing ID3D12GraphicsCommandList failed\n");
       batch->has_errors = true;
       return;

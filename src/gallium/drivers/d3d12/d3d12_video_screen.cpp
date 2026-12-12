@@ -170,6 +170,9 @@ d3d12_has_video_decode_support(struct pipe_screen *pscreen, enum pipe_video_prof
 #if VIDEO_CODEC_H265DEC
       case PIPE_VIDEO_PROFILE_HEVC_MAIN:
       case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
       {
          supportsProfile = true;
       } break;
@@ -679,6 +682,8 @@ d3d12_video_encode_supported_slice_structures(const D3D12_VIDEO_ENCODER_CODEC &c
 struct d3d12_encode_support_cap_allocations
 {
    D3D12_VIDEO_ENCODER_RATE_CONTROL_CQP rcCqp = { 25, 25, 25 };
+   D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR rcCbr = {};
+   D3D12_VIDEO_ENCODER_RATE_CONTROL_VBR rcVbr = {};
    D3D12_VIDEO_ENCODER_PROFILE_H264 h264prof = {};
    D3D12_VIDEO_ENCODER_LEVELS_H264 h264lvl = {};
    D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_H264 h264Gop = { 1, 0, 0, 0, 0 };
@@ -695,6 +700,15 @@ struct d3d12_encode_support_cap_allocations
 
 
 static bool
+d3d12_video_encode_supports_rate_control(ID3D12VideoDevice3 *device, D3D12_VIDEO_ENCODER_CODEC codec,
+                                         D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE mode)
+{
+   D3D12_FEATURE_DATA_VIDEO_ENCODER_RATE_CONTROL_MODE caps = { 0, codec, mode, FALSE };
+   return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_VIDEO_ENCODER_RATE_CONTROL_MODE,
+                                                &caps, sizeof(caps))) && caps.IsSupported;
+}
+
+static bool
 d3d12_video_encode_support_caps(const D3D12_VIDEO_ENCODER_CODEC &argTargetCodec,
                                 const D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC &maxResolution,
                                 DXGI_FORMAT encodeFormat,
@@ -709,12 +723,31 @@ d3d12_video_encode_support_caps(const D3D12_VIDEO_ENCODER_CODEC &argTargetCodec,
    capEncoderSupportData.NodeIndex = 0;
    capEncoderSupportData.Codec = argTargetCodec;
    capEncoderSupportData.InputFormat = encodeFormat;
-   capEncoderSupportData.RateControl = {};
-   capEncoderSupportData.RateControl.Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP;
-   capEncoderSupportData.RateControl.TargetFrameRate.Numerator = 60;
-   capEncoderSupportData.RateControl.TargetFrameRate.Denominator = 1;
-   capEncoderSupportData.RateControl.ConfigParams.pConfiguration_CQP = &cap_allocations.rcCqp;
-   capEncoderSupportData.RateControl.ConfigParams.DataSize = sizeof(cap_allocations.rcCqp);
+   auto &rate = capEncoderSupportData.RateControl;
+   rate = {};
+   rate.TargetFrameRate = { 60, 1 };
+   if (d3d12_video_encode_supports_rate_control(pD3D12VideoDevice, argTargetCodec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP)) {
+      rate.Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP;
+      rate.ConfigParams.pConfiguration_CQP = &cap_allocations.rcCqp;
+      rate.ConfigParams.DataSize = sizeof(cap_allocations.rcCqp);
+   } else if (d3d12_video_encode_supports_rate_control(pD3D12VideoDevice, argTargetCodec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR)) {
+      rate.Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR;
+      cap_allocations.rcCbr.TargetBitRate = 4000000;
+      rate.ConfigParams.pConfiguration_CBR = &cap_allocations.rcCbr;
+      rate.ConfigParams.DataSize = sizeof(cap_allocations.rcCbr);
+   } else if (d3d12_video_encode_supports_rate_control(pD3D12VideoDevice, argTargetCodec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR)) {
+      rate.Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR;
+      cap_allocations.rcVbr.TargetAvgBitRate = 4000000;
+      cap_allocations.rcVbr.PeakBitRate = 8000000;
+      rate.ConfigParams.pConfiguration_VBR = &cap_allocations.rcVbr;
+      rate.ConfigParams.DataSize = sizeof(cap_allocations.rcVbr);
+   } else {
+      return false;
+   }
+   if (rate.Mode != D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP) {
+      cap_allocations.h264Gop = { 30, 1, 0, 0, 0 };
+      cap_allocations.hevcGop = { 30, 1, 0 };
+   }
    capEncoderSupportData.IntraRefresh = D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_NONE;
    capEncoderSupportData.ResolutionsListCount = 1;
    capEncoderSupportData.pResolutionList = &maxResolution;
@@ -1032,6 +1065,8 @@ d3d12_has_video_process_support(struct pipe_screen *pscreen,
 
    outMinSupportedInput = {};
    outMaxSupportedInput = {};
+   D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT supportedCaps = {};
+   D3D12_VIDEO_SIZE_RANGE outputRange = {};
    uint32_t idxResol = 0;
    bool bSupportsAny = false;
    while (idxResol < ARRAY_SIZE(resolutionsList)) {
@@ -1043,16 +1078,27 @@ d3d12_has_video_process_support(struct pipe_screen *pscreen,
             // Save the first (maximum)
             if(!bSupportsAny) {
                outMaxSupportedInput = resolutionsList[idxResol];
+               outputRange = supportCaps.ScaleSupport.OutputSizeRange;
                bSupportsAny = true;
             }
 
             // Keep saving the other supported values to get the minimum
             outMinSupportedInput = resolutionsList[idxResol];
+            supportedCaps = supportCaps;
+            const auto &range = supportCaps.ScaleSupport.OutputSizeRange;
+            outputRange.MinWidth = MIN2(outputRange.MinWidth, range.MinWidth);
+            outputRange.MinHeight = MIN2(outputRange.MinHeight, range.MinHeight);
+            outputRange.MaxWidth = MAX2(outputRange.MaxWidth, range.MaxWidth);
+            outputRange.MaxHeight = MAX2(outputRange.MaxHeight, range.MaxHeight);
          }
       }
       idxResol++;
    }
 
+   if (bSupportsAny) {
+      supportCaps = supportedCaps;
+      supportCaps.ScaleSupport.OutputSizeRange = outputRange;
+   }
    return VideoFeatureAreaSupport.VideoProcessSupport && bSupportsAny;
 }
 
@@ -1584,6 +1630,8 @@ d3d12_has_video_encode_support(struct pipe_screen *pscreen,
                                                       sizeof(VideoFeatureAreaSupport)))) {
       return false;
    }
+   if (!VideoFeatureAreaSupport.VideoEncodeSupport)
+      return false;
    D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT d3d12_codec_support = { };
    bool supportsProfile = false;
    switch (profile) {
@@ -1734,7 +1782,6 @@ d3d12_has_video_encode_support(struct pipe_screen *pscreen,
          profDesc.DataSize = sizeof(profHEVC);
          profDesc.pHEVCProfile = &profHEVC;
          D3D12_VIDEO_ENCODER_CODEC codecDesc = d3d12_video_encoder_convert_codec_to_d3d12_enc_codec(profile);
-         supportsProfile = true;
          D3D12_VIDEO_ENCODER_LEVEL_TIER_CONSTRAINTS_HEVC minLvlSettingHEVC = { };
          D3D12_VIDEO_ENCODER_LEVEL_TIER_CONSTRAINTS_HEVC maxLvlSettingHEVC = { };
          D3D12_VIDEO_ENCODER_LEVEL_SETTING minLvl = {};
@@ -1750,6 +1797,7 @@ d3d12_has_video_encode_support(struct pipe_screen *pscreen,
                                                                                            maxLvl,
                                                                                            spD3D12VideoDevice.Get())) {
             d3d12_video_encoder_convert_from_d3d12_level_hevc(maxLvlSettingHEVC.Level, maxLvlSpec);
+            supportsProfile = true;
 
             D3D12_VIDEO_ENCODER_PROFILE_DESC d3d12_profile;
             d3d12_profile.pHEVCProfile = &profHEVC;
@@ -2306,7 +2354,7 @@ d3d12_has_video_encode_support(struct pipe_screen *pscreen,
          supportsProfile = false;
    }
 
-   return VideoFeatureAreaSupport.VideoEncodeSupport && supportsProfile;
+   return supportsProfile;
 }
 
 static int
@@ -2316,6 +2364,38 @@ d3d12_screen_get_video_param_decode(struct pipe_screen *pscreen,
                                     enum pipe_video_cap param)
 {
    switch (param) {
+#ifdef HAVE_ASB_DRM
+      case PIPE_VIDEO_CAP_DEC_PLANAR_OUTPUT: {
+         if (!d3d12_screen(pscreen)->asb_bridge)
+            return PIPE_FORMAT_NONE;
+         pipe_format format;
+         switch (profile) {
+         case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
+         case PIPE_VIDEO_PROFILE_HEVC_MAIN_422:
+         case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+            format = PIPE_FORMAT_NV12;
+            break;
+         case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+         case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
+            format = PIPE_FORMAT_P010;
+            break;
+         default:
+            return PIPE_FORMAT_NONE;
+         }
+         ComPtr<ID3D12VideoDevice> video;
+         if (FAILED(d3d12_screen(pscreen)->dev->QueryInterface(IID_PPV_ARGS(video.GetAddressOf()))))
+            return PIPE_FORMAT_NONE;
+         D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT caps = {};
+         const auto color = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+         caps.InputSample = {1280, 720, {d3d12_convert_pipe_video_profile_to_dxgi_format(profile), color}};
+         caps.OutputFormat = {d3d12_get_format(format), color};
+         caps.InputFrameRate = caps.OutputFrameRate = {30, 1};
+         if (FAILED(video->CheckFeatureSupport(D3D12_FEATURE_VIDEO_PROCESS_SUPPORT, &caps, sizeof(caps))) ||
+             !(caps.SupportFlags & D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED))
+            return PIPE_FORMAT_NONE;
+         return format;
+      }
+#endif
       case PIPE_VIDEO_CAP_REQUIRES_FLUSH_ON_END_FRAME:
          /* As sometimes we need to copy the output
             and sync with the context, we handle the
@@ -2446,13 +2526,13 @@ d3d12_screen_get_video_param_postproc(struct pipe_screen *pscreen,
             } else if (param == PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE) {
                return true;
             } else if (param == PIPE_VIDEO_CAP_VPP_MAX_INPUT_WIDTH) {
-               return supportCaps.ScaleSupport.OutputSizeRange.MaxWidth;
+               return maxSupportedInput.Width;
             } else if (param == PIPE_VIDEO_CAP_VPP_MAX_INPUT_HEIGHT) {
-               return supportCaps.ScaleSupport.OutputSizeRange.MaxHeight;
+               return maxSupportedInput.Height;
             } else if (param == PIPE_VIDEO_CAP_VPP_MIN_INPUT_WIDTH) {
-               return supportCaps.ScaleSupport.OutputSizeRange.MinWidth;
+               return minSupportedInput.Width;
             } else if (param == PIPE_VIDEO_CAP_VPP_MIN_INPUT_HEIGHT) {
-               return supportCaps.ScaleSupport.OutputSizeRange.MinHeight;
+               return minSupportedInput.Height;
             } else if (param == PIPE_VIDEO_CAP_VPP_MAX_OUTPUT_WIDTH) {
                return supportCaps.ScaleSupport.OutputSizeRange.MaxWidth;
             } else if (param == PIPE_VIDEO_CAP_VPP_MAX_OUTPUT_HEIGHT) {
@@ -2497,6 +2577,12 @@ d3d12_screen_get_video_param_encode(struct pipe_screen *pscreen,
                                     enum pipe_video_entrypoint entrypoint,
                                     enum pipe_video_cap param)
 {
+   if (d3d12_screen(pscreen)->is_asb_metal) {
+      if (profile == PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE || profile == PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE)
+         return 0;
+      if (param == PIPE_VIDEO_CAP_MAX_TEMPORAL_LAYERS)
+         return 1;
+   }
    bool bVideoEncodeRequiresTextureArray = false;
    uint32_t maxLvlEncode = 0u;
    D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC minResEncode = {};
@@ -2650,6 +2736,8 @@ d3d12_screen_get_video_param_encode(struct pipe_screen *pscreen,
                } else if (param == PIPE_VIDEO_CAP_SUPPORTED) {
                   return 1;
                } else if (param == PIPE_VIDEO_CAP_ENC_MAX_SLICES_PER_FRAME) {
+                  if (d3d12_screen(pscreen)->is_asb_metal && mostGeneralSubregionMode == D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME)
+                     return 1;
                   return maxSlices;
                } else if (param == PIPE_VIDEO_CAP_ENC_SLICES_STRUCTURE) {
                   return supportedSliceStructures;
@@ -2760,29 +2848,24 @@ d3d12_screen_get_video_param_encode(struct pipe_screen *pscreen,
       case PIPE_VIDEO_CAP_SUPPORTS_CONTIGUOUS_PLANES_MAP:
          return true;
       case PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR:
+      case PIPE_VIDEO_CAP_ENC_RATE_CONTROL_MODES:
       {
-         D3D12_FEATURE_DATA_VIDEO_ENCODER_RATE_CONTROL_MODE capRateControlModeData =
-         {
-            0,
-            d3d12_video_encoder_convert_codec_to_d3d12_enc_codec(profile),
-            D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR,
-            false
-         };
-
-         ComPtr<ID3D12VideoDevice3> spD3D12VideoDevice;
-         struct d3d12_screen *pD3D12Screen = (struct d3d12_screen *) pscreen;
-         if (FAILED(pD3D12Screen->dev->QueryInterface(IID_PPV_ARGS(spD3D12VideoDevice.GetAddressOf())))) {
-            // No video encode support in underlying d3d12 device (needs ID3D12VideoDevice3)
+         ComPtr<ID3D12VideoDevice3> video;
+         if (FAILED(d3d12_screen(pscreen)->dev->QueryInterface(IID_PPV_ARGS(video.GetAddressOf()))))
             return 0;
-         }
-
-         if (SUCCEEDED(spD3D12VideoDevice->CheckFeatureSupport(D3D12_FEATURE_VIDEO_ENCODER_RATE_CONTROL_MODE, &capRateControlModeData, sizeof(capRateControlModeData)))
-            && capRateControlModeData.IsSupported)
-            return 1; // Driver returns QVBR support OK
-
-         // No QVBR support
-         return 0;
-      } break;
+         const auto codec = d3d12_video_encoder_convert_codec_to_d3d12_enc_codec(profile);
+         const bool qvbr = d3d12_video_encode_supports_rate_control(video.Get(), codec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR);
+         if (param == PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR)
+            return qvbr;
+         unsigned modes = qvbr ? 1u << PIPE_H2645_ENC_RATE_CONTROL_METHOD_QUALITY_VARIABLE : 0;
+         if (d3d12_video_encode_supports_rate_control(video.Get(), codec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP))
+            modes |= 1u << PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
+         if (d3d12_video_encode_supports_rate_control(video.Get(), codec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR))
+            modes |= 1u << PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
+         if (d3d12_video_encode_supports_rate_control(video.Get(), codec, D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR))
+            modes |= 1u << PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE;
+         return modes;
+      }
       default:
          debug_printf("[d3d12_screen_get_video_param] unknown video param: %d\n", param);
          return 0;
@@ -3007,6 +3090,24 @@ static bool
 is_d3d12_video_process_format_supported(struct pipe_screen *screen,
                                         pipe_format format)
 {
+   const bool bgra = format == PIPE_FORMAT_B8G8R8A8_UNORM;
+   const bool rgb10 = format == PIPE_FORMAT_R10G10B10A2_UNORM || format == PIPE_FORMAT_R10G10B10X2_UNORM;
+   if (bgra || rgb10 || format == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      ComPtr<ID3D12VideoDevice> videoDevice;
+      if (FAILED(d3d12_screen(screen)->dev->QueryInterface(IID_PPV_ARGS(videoDevice.GetAddressOf()))))
+         return false;
+
+      D3D12_FEATURE_DATA_VIDEO_PROCESS_SUPPORT caps = {};
+      caps.InputSample = {1280, 720, bgra ?
+         D3D12_VIDEO_FORMAT{DXGI_FORMAT_NV12, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709} :
+         D3D12_VIDEO_FORMAT{DXGI_FORMAT_P010, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020}};
+      caps.OutputFormat = {d3d12_get_format(format), bgra ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 :
+         (rgb10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)};
+      caps.InputFrameRate = caps.OutputFrameRate = {30, 1};
+      return SUCCEEDED(videoDevice->CheckFeatureSupport(D3D12_FEATURE_VIDEO_PROCESS_SUPPORT, &caps, sizeof(caps))) &&
+             (caps.SupportFlags & D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED);
+   }
+
    // Return both VPBlit support and format is in known list
    return (screen->get_video_param(screen,
                         PIPE_VIDEO_PROFILE_UNKNOWN,
@@ -3022,7 +3123,9 @@ static bool
 is_d3d12_video_allowed_format(enum pipe_format format, enum pipe_video_entrypoint entrypoint)
 {
    if (entrypoint == PIPE_VIDEO_ENTRYPOINT_BITSTREAM) {
-      return ((format == PIPE_FORMAT_NV12) || (format == PIPE_FORMAT_P010));
+      return format == PIPE_FORMAT_NV12 || format == PIPE_FORMAT_P010 ||
+             format == PIPE_FORMAT_YUYV || format == PIPE_FORMAT_Y210 ||
+             format == PIPE_FORMAT_AYUV || format == PIPE_FORMAT_Y410;
    } else if (entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
       return ((format == PIPE_FORMAT_NV12) ||
               (format == PIPE_FORMAT_P010) ||
@@ -3030,10 +3133,6 @@ is_d3d12_video_allowed_format(enum pipe_format format, enum pipe_video_entrypoin
               (format == PIPE_FORMAT_YUYV /*maps to DXGI_FORMAT_YUY2*/) ||
               (format == PIPE_FORMAT_Y210) ||
               (format == PIPE_FORMAT_Y410));
-   } else if (entrypoint == PIPE_VIDEO_ENTRYPOINT_PROCESSING) {
-      return (format == PIPE_FORMAT_NV12) || (format == PIPE_FORMAT_P010)
-         || (format == PIPE_FORMAT_R8G8B8A8_UNORM) || (format == PIPE_FORMAT_R8G8B8A8_UINT)
-         || (format == PIPE_FORMAT_R8G8B8X8_UNORM) || (format == PIPE_FORMAT_R8G8B8X8_UINT);
    }
    return false;
 }
@@ -3044,15 +3143,34 @@ d3d12_video_buffer_is_format_supported(struct pipe_screen *screen,
                                        enum pipe_video_profile profile,
                                        enum pipe_video_entrypoint entrypoint)
 {
+   if (entrypoint == PIPE_VIDEO_ENTRYPOINT_PROCESSING)
+      return is_d3d12_video_process_format_supported(screen, format);
+
    // Check in allowed list of formats first
    if(!is_d3d12_video_allowed_format(format, entrypoint))
       return false;
 
    // If the VA frontend asks for all profiles, assign
    // a default profile based on the bitdepth
-   if(u_reduce_video_profile(profile) == PIPE_VIDEO_FORMAT_UNKNOWN)
-   {
-      profile = (format == PIPE_FORMAT_P010) ? PIPE_VIDEO_PROFILE_HEVC_MAIN_10 : PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+   if (u_reduce_video_profile(profile) == PIPE_VIDEO_FORMAT_UNKNOWN) {
+      switch (format) {
+      case PIPE_FORMAT_P010:
+         profile = PIPE_VIDEO_PROFILE_HEVC_MAIN_10;
+         break;
+      case PIPE_FORMAT_YUYV:
+      case PIPE_FORMAT_Y210:
+         profile = PIPE_VIDEO_PROFILE_HEVC_MAIN10_422;
+         break;
+      case PIPE_FORMAT_AYUV:
+         profile = PIPE_VIDEO_PROFILE_HEVC_MAIN_444;
+         break;
+      case PIPE_FORMAT_Y410:
+         profile = PIPE_VIDEO_PROFILE_HEVC_MAIN10_444;
+         break;
+      default:
+         profile = PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN;
+         break;
+      }
    }
 
    // Then check is the underlying driver supports the allowed formats
@@ -3060,8 +3178,6 @@ d3d12_video_buffer_is_format_supported(struct pipe_screen *screen,
       return is_d3d12_video_decode_format_supported(screen, format, profile);
    } else if (entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE) {
       return is_d3d12_video_encode_format_supported(screen, format, profile);
-   } else if (entrypoint == PIPE_VIDEO_ENTRYPOINT_PROCESSING) {
-      return is_d3d12_video_process_format_supported(screen, format);
    }
    return false;
 }

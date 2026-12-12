@@ -714,46 +714,53 @@ d3d12_video_decoder_end_frame(struct pipe_video_codec *codec,
       /// We cannot use the standalone video buffer allocation directly and we must use instead
       /// either a ID3D12Resource with DECODE_REFERENCE only flag or a texture array within the same
       /// allocation
-      /// Do GPU->GPU texture copy from decode output to pipe target decode texture sampler view planes
       ///
 
+      const UINT planeCount = pD3D12VideoBuffer->num_planes;
+      if (planeCount != util_format_get_num_planes(d3d12_get_pipe_format(outputDesc.Format)))
+         return 1;
+
       // Get destination resource
-      struct pipe_sampler_view **pPipeDstViews = target->get_sampler_view_planes(target);
+      struct pipe_resource *dstPlanes[VL_MAX_SURFACES] = {};
+      target->get_resources(target, dstPlanes);
 
       // Get source pipe_resource
       pipe_resource *pPipeSrc =
          d3d12_resource_from_resource(&pD3D12Screen->base, d3d12OutputArguments.pOutputTexture2D);
-      assert(pPipeSrc);
+      if (!pPipeSrc)
+         return 1;
 
       // GPU wait on the graphics context which will do the copy until the decode finishes
       pD3D12Dec->base.context->fence_server_sync(pD3D12Dec->base.context,
                                                  (struct pipe_fence_handle *)pD3D12Dec->m_inflightResourcesPool[inflightIndexBeforeFlush].m_fence.get(), 0);
 
       // Copy all format subresources/texture planes
-      for (PlaneSlice = 0; PlaneSlice < pD3D12Dec->m_decodeFormatInfo.PlaneCount; PlaneSlice++) {
-         assert(d3d12OutputArguments.OutputSubresource < INT16_MAX);
+      struct pipe_resource *srcPlane = pPipeSrc;
+      for (PlaneSlice = 0; PlaneSlice < planeCount; PlaneSlice++, srcPlane = srcPlane->next) {
+         struct pipe_resource *dstPlane = dstPlanes[PlaneSlice];
+         assert(ArraySlice < INT16_MAX);
          struct pipe_box box;
          u_box_3d(0,
                   0,
-                  // src array slice, taken as Z for TEXTURE_2D_ARRAY
-                  static_cast<int16_t>(d3d12OutputArguments.OutputSubresource),
-                  static_cast<int>(pPipeDstViews[PlaneSlice]->texture->width0),
-                  static_cast<int16_t>(pPipeDstViews[PlaneSlice]->texture->height0),
+                  static_cast<int16_t>(ArraySlice),
+                  static_cast<int>(MIN2(dstPlane->width0, srcPlane->width0)),
+                  static_cast<int16_t>(MIN2(dstPlane->height0, srcPlane->height0)),
                   1, &box);
 
          pD3D12Dec->base.context->resource_copy_region(pD3D12Dec->base.context,
-                                                       pPipeDstViews[PlaneSlice]->texture,              // dst
+                                                       dstPlane,                                       // dst
                                                        0,                                               // dst level
                                                        0,                                               // dstX
                                                        0,                                               // dstY
                                                        0,                                               // dstZ
-                                                       (PlaneSlice == 0) ? pPipeSrc : pPipeSrc->next,   // src
+                                                       srcPlane,                                       // src
                                                        0,                                               // src level
                                                        &box);
       }
       // Flush resource_copy_region batch
       // The output surface fence is the graphics queue that will signal after the copy ends
       pD3D12Dec->base.context->flush(pD3D12Dec->base.context, picture->out_fence, PIPE_FLUSH_ASYNC | PIPE_FLUSH_HINT_FINISH);
+      pipe_resource_reference(&pPipeSrc, NULL);
    }
    return 0;
 }
@@ -1375,10 +1382,24 @@ d3d12_video_decoder_store_converted_dxva_picparams_from_pipe_input(
 #if VIDEO_CODEC_H265DEC
       case d3d12_video_decode_profile_type_hevc:
       {
-         size_t dxvaPicParamsBufferSize = sizeof(DXVA_PicParams_HEVC);
          pipe_h265_picture_desc *pPicControlHEVC = (pipe_h265_picture_desc *) picture;
-         DXVA_PicParams_HEVC dxvaPicParamsHEVC =
+         DXVA_PicParams_HEVC_RangeExt dxvaPicParamsHEVC = {};
+         dxvaPicParamsHEVC.params =
             d3d12_video_decoder_dxva_picparams_from_pipe_picparams_hevc(pD3D12Dec, codec->base.profile, pPicControlHEVC);
+
+         size_t dxvaPicParamsBufferSize = sizeof(dxvaPicParamsHEVC.params);
+         if (dxvaPicParamsHEVC.params.chroma_format_idc > 1) {
+            const auto &rext = pPicControlHEVC->range_extension;
+            dxvaPicParamsBufferSize = sizeof(dxvaPicParamsHEVC);
+            dxvaPicParamsHEVC.dwRangeExtensionFlags = rext.flags;
+            dxvaPicParamsHEVC.diff_cu_chroma_qp_offset_depth = rext.diff_cu_chroma_qp_offset_depth;
+            dxvaPicParamsHEVC.log2_sao_offset_scale_luma = rext.log2_sao_offset_scale_luma;
+            dxvaPicParamsHEVC.log2_sao_offset_scale_chroma = rext.log2_sao_offset_scale_chroma;
+            dxvaPicParamsHEVC.log2_max_transform_skip_block_size_minus2 = rext.log2_max_transform_skip_block_size_minus2;
+            memcpy(dxvaPicParamsHEVC.cb_qp_offset_list, rext.cb_qp_offset_list, sizeof(rext.cb_qp_offset_list));
+            memcpy(dxvaPicParamsHEVC.cr_qp_offset_list, rext.cr_qp_offset_list, sizeof(rext.cr_qp_offset_list));
+            dxvaPicParamsHEVC.chroma_qp_offset_list_len_minus1 = rext.chroma_qp_offset_list_len_minus1;
+         }
 
          d3d12_video_decoder_store_dxva_picparams_in_picparams_buffer(codec,
                                                                       &dxvaPicParamsHEVC,
@@ -1558,6 +1579,9 @@ d3d12_video_decoder_convert_pipe_video_profile_to_profile_type(enum pipe_video_p
          return d3d12_video_decode_profile_type_h264;
       case PIPE_VIDEO_PROFILE_HEVC_MAIN:
       case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
          return d3d12_video_decode_profile_type_hevc;
       case PIPE_VIDEO_PROFILE_AV1_MAIN:
          return d3d12_video_decode_profile_type_av1;
@@ -1586,6 +1610,12 @@ d3d12_video_decoder_convert_pipe_video_profile_to_d3d12_profile(enum pipe_video_
          return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN;
       case PIPE_VIDEO_PROFILE_HEVC_MAIN_10:
          return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10;
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN10_422:
+         return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_422;
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN_444:
+         return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444;
+      case PIPE_VIDEO_PROFILE_HEVC_MAIN10_444:
+         return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444;
       case PIPE_VIDEO_PROFILE_AV1_MAIN:
          return D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0;
       case PIPE_VIDEO_PROFILE_VP9_PROFILE0:
@@ -1614,6 +1644,13 @@ d3d12_video_decoder_resolve_profile(d3d12_video_decode_profile_type profileType,
                return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN;
             case DXGI_FORMAT_P010:
                return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10;
+            case DXGI_FORMAT_YUY2:
+            case DXGI_FORMAT_Y210:
+               return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_422;
+            case DXGI_FORMAT_AYUV:
+               return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444;
+            case DXGI_FORMAT_Y410:
+               return D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444;
             default:
             {
                UNREACHABLE("Unsupported decode_format");

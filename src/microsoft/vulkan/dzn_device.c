@@ -2467,13 +2467,31 @@ dzn_queue_init(struct dzn_queue *queue,
       pdev->queue_families[pCreateInfo->queueFamilyIndex].desc;
 
    float priority_in = pCreateInfo->pQueuePriorities[index_in_family];
-   queue_desc.Priority =
-      priority_in > 0.5f ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+   queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+   if (priority_in > 0.5f) {
+      D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY priority = {
+         .CommandListType = queue_desc.Type,
+         .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
+      };
+      if (SUCCEEDED(ID3D12Device1_CheckFeatureSupport(device->dev,
+             D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &priority, sizeof(priority))) &&
+          priority.PriorityForTypeIsSupported)
+         queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+   }
    queue_desc.NodeMask = 0;
 
-   if (FAILED(ID3D12Device1_CreateCommandQueue(device->dev, &queue_desc,
-                                               &IID_ID3D12CommandQueue,
-                                               (void **)&queue->cmdqueue))) {
+   HRESULT hr = ID3D12Device1_CreateCommandQueue(device->dev, &queue_desc,
+                                                &IID_ID3D12CommandQueue,
+                                                (void **)&queue->cmdqueue);
+   if (FAILED(hr) && queue_desc.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH &&
+       hr != E_OUTOFMEMORY && hr != DXGI_ERROR_DEVICE_REMOVED &&
+       hr != DXGI_ERROR_DEVICE_HUNG && hr != DXGI_ERROR_DEVICE_RESET) {
+      queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+      hr = ID3D12Device1_CreateCommandQueue(device->dev, &queue_desc,
+                                           &IID_ID3D12CommandQueue,
+                                           (void **)&queue->cmdqueue);
+   }
+   if (FAILED(hr)) {
       dzn_queue_finish(queue);
       return vk_error(device->vk.physical->instance, VK_ERROR_INITIALIZATION_FAILED);
    }

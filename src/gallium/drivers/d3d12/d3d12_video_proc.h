@@ -128,7 +128,8 @@ struct d3d12_video_processor
    struct d3d12_fence* input_surface_fence = NULL;
    uint64_t input_surface_fence_value;
    std::vector<D3D12_RESOURCE_BARRIER> m_barrierTransitionsScratch;
-   std::vector<DXGI_FORMAT> m_inputFormatsScratch;
+   std::vector<D3D12_VIDEO_FORMAT> m_inputFormats;
+   D3D12_VIDEO_FORMAT m_outputFormat = {};
 };
 
 struct pipe_video_codec *
@@ -136,10 +137,9 @@ d3d12_video_processor_create(struct pipe_context *context, const struct pipe_vid
 
 bool
 d3d12_video_processor_check_caps_and_create_processor(struct d3d12_video_processor *pD3D12Proc,
-                                                        std::vector<DXGI_FORMAT> InputFormats,
-                                                        DXGI_COLOR_SPACE_TYPE InputColorSpace,
-                                                        DXGI_FORMAT OutputFormat,
-                                                        DXGI_COLOR_SPACE_TYPE OutputColorSpace);
+                                                        const std::vector<D3D12_VIDEO_FORMAT> &InputFormats,
+                                                        D3D12_VIDEO_FORMAT OutputFormat,
+                                                        UINT InputWidth, UINT InputHeight);
 
 bool
 d3d12_video_processor_create_command_objects(struct d3d12_video_processor *pD3D12Proc);

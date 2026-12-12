@@ -1756,6 +1756,17 @@ struct pipe_h265_picture_desc
 
    struct pipe_h265_pps *pps;
 
+   struct {
+      uint16_t flags;
+      uint8_t diff_cu_chroma_qp_offset_depth;
+      uint8_t chroma_qp_offset_list_len_minus1;
+      uint8_t log2_sao_offset_scale_luma;
+      uint8_t log2_sao_offset_scale_chroma;
+      uint8_t log2_max_transform_skip_block_size_minus2;
+      int8_t cb_qp_offset_list[6];
+      int8_t cr_qp_offset_list[6];
+   } range_extension;
+
    uint8_t IDRPicFlag;
    uint8_t RAPPicFlag;
    /*

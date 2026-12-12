@@ -288,45 +288,43 @@ d3d12_video_encoder_references_manager_h264::begin_frame(const D3D12_VIDEO_ENCOD
    /// Copy DPB snapshot from pipe params
    ///
 
-   m_curFrameState.ReferenceFramesReconPictureDescriptorsCount =
-      static_cast<uint32_t>(m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors.size());
-   m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors.resize(h264Pic->dpb_size);
-   m_CurrentFrameReferencesData.ReferenceTextures.pResources.resize(h264Pic->dpb_size);
-   m_CurrentFrameReferencesData.ReferenceTextures.pSubresources.resize(h264Pic->dpb_size);
-   m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors.resize(h264Pic->dpb_size);
-   m_CurrentFrameReferencesData.ReconstructedPicTexture = { NULL, 0u };
-   for (uint8_t i = 0; i < h264Pic->dpb_size; i++) {
-      //
-      // Set entry DPB members
-      //
-      m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors[i].FrameDecodingOrderNumber =
-         h264Pic->dpb[i].frame_idx;
-      m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors[i].IsLongTermReference =
-         h264Pic->dpb[i].is_ltr;
-      m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors[i].LongTermPictureIdx =
-         h264Pic->dpb[i].is_ltr ? h264Pic->dpb[i].frame_idx : 0u;
-      m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors[i].PictureOrderCountNumber =
-         h264Pic->dpb[i].pic_order_cnt;
-      // mirror indices between DPB entries and allocation arrays
-      m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors[i].ReconstructedPictureResourceIndex = i;
-      m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors[i].TemporalLayerIndex =
-         h264Pic->dpb[i].temporal_id;
+   auto &descriptors = m_CurrentFrameReferencesData.pReferenceFramesReconPictureDescriptors;
+   auto &textures = m_CurrentFrameReferencesData.ReferenceTextures;
+   descriptors.clear();
+   textures.pResources.clear();
+   textures.pSubresources.clear();
+   m_CurrentFrameReferencesData.ReconstructedPicTexture = {};
+   UINT indices[PIPE_H264_MAX_DPB_SIZE];
+   std::fill_n(indices, PIPE_H264_MAX_DPB_SIZE, PIPE_H2645_LIST_REF_INVALID_ENTRY);
+   const bool hasSurfaceIds = h264Pic->dpb_curr_pic < h264Pic->dpb_size && h264Pic->dpb[h264Pic->dpb_curr_pic].id;
+   for (uint8_t i = 0; i < h264Pic->dpb_size; ++i) {
+      const auto &entry = h264Pic->dpb[i];
+      if (!entry.buffer || entry.evict || (hasSurfaceIds && !entry.id))
+         continue;
 
-      //
-      // Set texture allocations
-      //
-
-      struct d3d12_video_buffer *vidbuf = (struct d3d12_video_buffer *) h264Pic->dpb[i].buffer;
-      m_CurrentFrameReferencesData.ReferenceTextures.pResources[i] = d3d12_resource_resource(vidbuf->texture);
-      m_CurrentFrameReferencesData.ReferenceTextures.pSubresources[i] = vidbuf->idx_texarray_slots;
-
-      if (h264Pic->dpb[i].pic_order_cnt == h264Pic->pic_order_cnt) {
-         m_CurrentFrameReferencesData.ReconstructedPicTexture.pReconstructedPicture =
-            m_CurrentFrameReferencesData.ReferenceTextures.pResources[i];
-         m_CurrentFrameReferencesData.ReconstructedPicTexture.ReconstructedPictureSubresource =
-            m_CurrentFrameReferencesData.ReferenceTextures.pSubresources[i];
+      auto *vidbuf = reinterpret_cast<struct d3d12_video_buffer *>(entry.buffer);
+      auto *resource = d3d12_resource_resource(vidbuf->texture);
+      if (i == h264Pic->dpb_curr_pic && entry.pic_order_cnt == h264Pic->pic_order_cnt) {
+         m_CurrentFrameReferencesData.ReconstructedPicTexture = { resource, vidbuf->idx_texarray_slots };
+         continue;
       }
+
+      indices[i] = static_cast<UINT>(descriptors.size());
+      D3D12_VIDEO_ENCODER_REFERENCE_PICTURE_DESCRIPTOR_H264 desc = {};
+      desc.FrameDecodingOrderNumber = entry.frame_idx;
+      desc.IsLongTermReference = entry.is_ltr;
+      desc.LongTermPictureIdx = entry.is_ltr ? entry.frame_idx : 0u;
+      desc.PictureOrderCountNumber = entry.pic_order_cnt;
+      desc.ReconstructedPictureResourceIndex = indices[i];
+      desc.TemporalLayerIndex = entry.temporal_id;
+      descriptors.push_back(desc);
+      textures.pResources.push_back(resource);
+      textures.pSubresources.push_back(vidbuf->idx_texarray_slots);
    }
+
+   const auto referenceIndex = [&](uint8_t slot) -> UINT {
+      return slot < h264Pic->dpb_size ? indices[slot] : PIPE_H2645_LIST_REF_INVALID_ENTRY;
+   };
 
    ///
    /// Set pic control info
@@ -449,7 +447,7 @@ d3d12_video_encoder_references_manager_h264::begin_frame(const D3D12_VIDEO_ENCOD
       m_curFrameState.List0ReferenceFramesCount = h264Pic->num_ref_idx_l0_active_minus1 + 1;
       m_CurrentFrameReferencesData.pList0ReferenceFrames.resize(m_curFrameState.List0ReferenceFramesCount);
       for (unsigned i = 0; i < m_curFrameState.List0ReferenceFramesCount; i++)
-         m_CurrentFrameReferencesData.pList0ReferenceFrames[i] = h264Pic->ref_list0[i];
+         m_CurrentFrameReferencesData.pList0ReferenceFrames[i] = referenceIndex(h264Pic->ref_list0[i]);
       m_curFrameState.pList0ReferenceFrames = m_CurrentFrameReferencesData.pList0ReferenceFrames.data();
 
       // Shallow Copy L0 ref modification list
@@ -472,7 +470,7 @@ d3d12_video_encoder_references_manager_h264::begin_frame(const D3D12_VIDEO_ENCOD
       m_curFrameState.List1ReferenceFramesCount = h264Pic->num_ref_idx_l1_active_minus1 + 1;
       m_CurrentFrameReferencesData.pList1ReferenceFrames.resize(m_curFrameState.List1ReferenceFramesCount);
       for (unsigned i = 0; i < m_curFrameState.List1ReferenceFramesCount; i++)
-         m_CurrentFrameReferencesData.pList1ReferenceFrames[i] = h264Pic->ref_list1[i];
+         m_CurrentFrameReferencesData.pList1ReferenceFrames[i] = referenceIndex(h264Pic->ref_list1[i]);
       m_curFrameState.pList1ReferenceFrames = m_CurrentFrameReferencesData.pList1ReferenceFrames.data();
 
       // Shallow Copy L1 ref modification list

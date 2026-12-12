@@ -286,25 +286,24 @@ d3d12_video_encoder_update_current_rate_control_h264(struct d3d12_video_encoder 
       {
          pD3D12Enc->m_currentEncodeConfig.m_encoderRateControlDesc[h264Pic->pic_ctrl.temporal_id].m_Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP;
 
-         // Load previous RC state for all frames and only update the current frame
-         pD3D12Enc->m_currentEncodeConfig.m_encoderRateControlDesc[h264Pic->pic_ctrl.temporal_id].m_Config.m_Configuration_CQP =
-                  m_prevRCState.m_Config.m_Configuration_CQP;
+         auto &qp = pD3D12Enc->m_currentEncodeConfig.m_encoderRateControlDesc[h264Pic->pic_ctrl.temporal_id].m_Config.m_Configuration_CQP;
+         if (m_prevRCState.m_Mode == D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP && pD3D12Enc->m_fenceValue > 1)
+            qp = m_prevRCState.m_Config.m_Configuration_CQP;
+         else
+            qp = { picture->init_qp, picture->init_qp, picture->init_qp };
          switch (picture->picture_type) {
             case PIPE_H2645_ENC_PICTURE_TYPE_P:
             {
-               pD3D12Enc->m_currentEncodeConfig.m_encoderRateControlDesc[h264Pic->pic_ctrl.temporal_id].m_Config.m_Configuration_CQP
-                  .ConstantQP_InterPredictedFrame_PrevRefOnly = picture->quant_p_frames;
+               qp.ConstantQP_InterPredictedFrame_PrevRefOnly = picture->quant_p_frames;
             } break;
             case PIPE_H2645_ENC_PICTURE_TYPE_B:
             {
-               pD3D12Enc->m_currentEncodeConfig.m_encoderRateControlDesc[h264Pic->pic_ctrl.temporal_id].m_Config.m_Configuration_CQP
-                  .ConstantQP_InterPredictedFrame_BiDirectionalRef = picture->quant_b_frames;
+               qp.ConstantQP_InterPredictedFrame_BiDirectionalRef = picture->quant_b_frames;
             } break;
             case PIPE_H2645_ENC_PICTURE_TYPE_I:
             case PIPE_H2645_ENC_PICTURE_TYPE_IDR:
             {
-               pD3D12Enc->m_currentEncodeConfig.m_encoderRateControlDesc[h264Pic->pic_ctrl.temporal_id].m_Config.m_Configuration_CQP
-                  .ConstantQP_FullIntracodedFrame = picture->quant_i_frames;
+               qp.ConstantQP_FullIntracodedFrame = picture->quant_i_frames;
             } break;
             default:
             {

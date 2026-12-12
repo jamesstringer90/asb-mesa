@@ -181,9 +181,11 @@ d3d12_video_buffer_create_impl(struct pipe_context *pipe,
    pD3D12VideoBuffer->base.bind |=  PIPE_BIND_CUSTOM;
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
    struct d3d12_screen *dscreen = (struct d3d12_screen*) pipe->screen;
+   const bool packed_yuv = util_format_is_yuv(tmpl->buffer_format) &&
+                           util_format_get_num_planes(tmpl->buffer_format) == 1;
    if ((dscreen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) &&
       ((pD3D12VideoBuffer->base.bind & PIPE_BIND_VIDEO_DECODE_DPB) == 0) &&
-      ((pD3D12VideoBuffer->base.bind & PIPE_BIND_VIDEO_ENCODE_DPB) == 0))
+      ((pD3D12VideoBuffer->base.bind & PIPE_BIND_VIDEO_ENCODE_DPB) == 0) && !packed_yuv)
       pD3D12VideoBuffer->base.bind |= (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
 

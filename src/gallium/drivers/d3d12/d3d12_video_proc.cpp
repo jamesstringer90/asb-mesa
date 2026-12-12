@@ -64,7 +64,6 @@ d3d12_video_processor_begin_frame(struct pipe_video_codec * codec,
     struct d3d12_video_buffer *pOutputVideoBuffer = (struct d3d12_video_buffer *) target;
 
     ID3D12Resource *pDstD3D12Res = d3d12_resource_resource(pOutputVideoBuffer->texture);    
-    auto dstDesc = GetDesc(pDstD3D12Res);
     pD3D12Proc->m_OutputArguments = {
         //struct D3D12_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS args;
         {
@@ -78,13 +77,13 @@ d3d12_video_processor_begin_frame(struct pipe_video_codec * codec,
                         0 // UINT Subresource;
                 }
             },
-            { 0, 0, (int) dstDesc.Width, (int) dstDesc.Height }
+            { 0, 0, (int) target->width, (int) target->height }
         },
         // struct d3d12_resource* buffer;
         pOutputVideoBuffer,
     };
     
-    debug_printf("d3d12_video_processor_begin_frame: Beginning new scene with Output ID3D12Resource: %p (%d %d)\n", pDstD3D12Res, (int) dstDesc.Width, (int) dstDesc.Height);
+    debug_printf("d3d12_video_processor_begin_frame: Beginning new scene with Output ID3D12Resource: %p (%d %d)\n", pDstD3D12Res, (int) target->width, (int) target->height);
 }
 
 int
@@ -102,57 +101,33 @@ d3d12_video_processor_end_frame(struct pipe_video_codec * codec,
       assert(false);
     }
 
-    auto curOutputDesc = GetOutputStreamDesc(pD3D12Proc->m_spVideoProcessor.Get());
-    auto curOutputTexFmt = GetDesc(pD3D12Proc->m_OutputArguments.args.OutputStream[0].pTexture2D).Format;
-    
-    bool inputFmtsMatch = pD3D12Proc->m_inputStreamDescs.size() == pD3D12Proc->m_ProcessInputs.size();
-    unsigned curInputIdx = 0;
-    while( (curInputIdx < pD3D12Proc->m_inputStreamDescs.size()) && inputFmtsMatch)    
-    {
-        inputFmtsMatch = inputFmtsMatch && (pD3D12Proc->m_inputStreamDescs[curInputIdx].Format == GetDesc(pD3D12Proc->m_ProcessInputs[curInputIdx].InputStream[0].pTexture2D).Format);
-        curInputIdx++;
-    }
+    if (pD3D12Proc->m_ProcessInputs.empty())
+        return 0;
 
-    bool inputCountMatches = (pD3D12Proc->m_ProcessInputs.size() == pD3D12Proc->m_spVideoProcessor->GetNumInputStreamDescs());
-    bool outputFmtMatches = (curOutputDesc.Format == curOutputTexFmt);
-    bool needsVPRecreation = (
-        !inputCountMatches // Requested batch has different number of Inputs to be blit'd
-        || !outputFmtMatches // output texture format different than vid proc object expects
-        || !inputFmtsMatch // inputs texture formats different than vid proc object expects
-    );
-
-    if(needsVPRecreation) {
-        debug_printf("[d3d12_video_processor] d3d12_video_processor_end_frame - Attempting to re-create ID3D12VideoProcessor "
-                      "input count matches %d inputFmtsMatch: %d outputFmtsMatch %d \n", inputCountMatches, inputFmtsMatch, outputFmtMatches);
-        
-        DXGI_COLOR_SPACE_TYPE OutputColorSpace = d3d12_convert_from_legacy_color_space(
-          !util_format_is_yuv(d3d12_get_pipe_format(curOutputTexFmt)),
-          util_format_get_blocksize(d3d12_get_pipe_format(curOutputTexFmt)) * 8 /*bytes to bits conversion*/,
-          /* StudioRGB= */ false,
-          /* P709= */ true,
-          /* StudioYUV= */ true);
-        
-        auto& InputFormats = pD3D12Proc->m_inputFormatsScratch;
-        InputFormats.clear();
-        for(const auto& curInput : pD3D12Proc->m_ProcessInputs)
-        {
-            InputFormats.push_back(GetDesc(curInput.InputStream[0].pTexture2D).Format);
-        }
-        DXGI_COLOR_SPACE_TYPE InputColorSpace = d3d12_convert_from_legacy_color_space(
-          !util_format_is_yuv(d3d12_get_pipe_format(InputFormats[0])),
-          util_format_get_blocksize(d3d12_get_pipe_format(InputFormats[0])) * 8 /*bytes to bits conversion*/,
-          /* StudioRGB= */ false,
-          /* P709= */ true,
-          /* StudioYUV= */ true);
-
-        // Release previous allocation
+    const auto &inputs = pD3D12Proc->m_inputFormats;
+    const auto &output = pD3D12Proc->m_outputFormat;
+    const auto &inputDescs = pD3D12Proc->m_inputStreamDescs;
+    const auto &outputDesc = pD3D12Proc->m_outputStreamDesc;
+    const auto &src = pD3D12Proc->m_ProcessInputs.front().Transform.SourceRectangle;
+    const UINT inputWidth = src.right - src.left;
+    const UINT inputHeight = src.bottom - src.top;
+    const bool inputsMatch = inputs.size() == inputDescs.size() &&
+        std::equal(inputs.begin(), inputs.end(), inputDescs.begin(),
+                   [](const D3D12_VIDEO_FORMAT &format, const D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC &desc) {
+                       return format.Format == desc.Format && format.ColorSpace == desc.ColorSpace;
+                   });
+    if (!pD3D12Proc->m_spVideoProcessor || !inputsMatch ||
+        inputDescs.front().SourceSizeRange.MaxWidth != inputWidth ||
+        inputDescs.front().SourceSizeRange.MaxHeight != inputHeight ||
+        output.Format != outputDesc.Format || output.ColorSpace != outputDesc.ColorSpace) {
         pD3D12Proc->m_spVideoProcessor.Reset();
-        if(!d3d12_video_processor_check_caps_and_create_processor(pD3D12Proc, InputFormats, InputColorSpace, curOutputTexFmt, OutputColorSpace))
-        {
-            debug_printf("[d3d12_video_processor] d3d12_video_processor_end_frame - Failure when "
-                      " trying to re-create the ID3D12VideoProcessor for current batch streams configuration\n");
-            assert(false);
-        }      
+        if (!d3d12_video_processor_check_caps_and_create_processor(pD3D12Proc, inputs, output, inputWidth, inputHeight)) {
+            pD3D12Proc->m_needsGPUFlush = false;
+            pD3D12Proc->m_ProcessInputs.clear();
+            pD3D12Proc->m_InputBuffers.clear();
+            pD3D12Proc->m_inputFormats.clear();
+            return 1;
+        }
     }
 
     auto& barrier_transitions = pD3D12Proc->m_barrierTransitionsScratch;
@@ -188,6 +163,34 @@ d3d12_video_processor_end_frame(struct pipe_video_codec * codec,
     return 0;
 }
 
+static DXGI_COLOR_SPACE_TYPE
+d3d12_video_processor_color_space(DXGI_FORMAT format,
+                                  enum pipe_video_vpp_color_primaries primaries,
+                                  enum pipe_video_vpp_transfer_characteristic transfer,
+                                  enum pipe_video_vpp_matrix_coefficients matrix,
+                                  enum pipe_video_vpp_color_range range,
+                                  enum pipe_video_vpp_chroma_siting siting)
+{
+    const pipe_format pipeFormat = d3d12_get_pipe_format(format);
+    const bool rgb = !util_format_is_yuv(pipeFormat);
+    const bool studio = range == PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_REDUCED;
+    const bool topLeft = (siting & PIPE_VIDEO_VPP_CHROMA_SITING_VERTICAL_TOP) != 0;
+    if (primaries == PIPE_VIDEO_VPP_PRI_BT2020 && transfer == PIPE_VIDEO_VPP_TRC_SMPTE2084) {
+        if (rgb)
+            return studio ? DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        return topLeft ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+    }
+    if (!rgb && matrix == PIPE_VIDEO_VPP_MCF_BT2020_NCL) {
+        if (transfer == PIPE_VIDEO_VPP_TRC_ARIB_STD_B67)
+            return studio ? DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020 : DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020;
+        return range == PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_FULL ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020 :
+                                                               DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+    }
+    const bool bt709 = matrix != PIPE_VIDEO_VPP_MCF_BT470BG && matrix != PIPE_VIDEO_VPP_MCF_SMPTE170M;
+    return d3d12_convert_from_legacy_color_space(rgb, util_format_get_blocksize(pipeFormat) * 8, studio,
+                                                bt709, range != PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_FULL);
+}
+
 int
 d3d12_video_processor_process_frame(struct pipe_video_codec *codec,
                         struct pipe_video_buffer *input_texture,
@@ -203,6 +206,14 @@ d3d12_video_processor_process_frame(struct pipe_video_codec *codec,
     struct d3d12_video_buffer *pInputVideoBuffer = (struct d3d12_video_buffer *) input_texture;
 
     ID3D12Resource *pSrcD3D12Res = d3d12_resource_resource(pInputVideoBuffer->texture);
+    const DXGI_FORMAT inputFormat = GetDesc(pSrcD3D12Res).Format;
+    const DXGI_FORMAT outputFormat = GetDesc(pD3D12Proc->m_OutputArguments.args.OutputStream[0].pTexture2D).Format;
+    pD3D12Proc->m_inputFormats.push_back({inputFormat, d3d12_video_processor_color_space(
+        inputFormat, process_properties->in_color_primaries, process_properties->in_transfer_characteristics,
+        process_properties->in_matrix_coefficients, process_properties->in_color_range, process_properties->in_chroma_siting)});
+    pD3D12Proc->m_outputFormat = {outputFormat, d3d12_video_processor_color_space(
+        outputFormat, process_properties->out_color_primaries, process_properties->out_transfer_characteristics,
+        process_properties->out_matrix_coefficients, process_properties->out_color_range, process_properties->out_chroma_siting)};
 
     // y0 = top
     // x0 = left
@@ -410,6 +421,7 @@ d3d12_video_processor_flush(struct pipe_video_codec * codec)
     }
     pD3D12Proc->m_ProcessInputs.clear();
     pD3D12Proc->m_InputBuffers.clear();
+    pD3D12Proc->m_inputFormats.clear();
 
     return;
 
@@ -453,10 +465,7 @@ d3d12_video_processor_create(struct pipe_context *context, const struct pipe_vid
    pD3D12Proc->m_pD3D12Screen = d3d12_screen(pD3D12Ctx->base.screen);
 
     // Assume defaults for now, can re-create if necessary when d3d12_video_processor_end_frame kicks off the processing
-    DXGI_COLOR_SPACE_TYPE InputColorSpace = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
-    std::vector<DXGI_FORMAT> InputFormats = { DXGI_FORMAT_NV12 };
-    DXGI_FORMAT OutputFormat = DXGI_FORMAT_NV12;
-    DXGI_COLOR_SPACE_TYPE OutputColorSpace = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+    const D3D12_VIDEO_FORMAT defaultFormat = {DXGI_FORMAT_NV12, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709};
 
    ///
    /// Create processor objects
@@ -472,7 +481,7 @@ d3d12_video_processor_create(struct pipe_context *context, const struct pipe_vid
       goto failed;
    }
 
-   if (!d3d12_video_processor_check_caps_and_create_processor(pD3D12Proc, InputFormats, InputColorSpace, OutputFormat, OutputColorSpace)) {
+   if (!d3d12_video_processor_check_caps_and_create_processor(pD3D12Proc, {defaultFormat}, defaultFormat, 1280, 720)) {
       debug_printf("[d3d12_video_processor] d3d12_video_create_processor - Failure on "
                       "d3d12_video_processor_check_caps_and_create_processor\n");
       goto failed;
@@ -489,7 +498,7 @@ d3d12_video_processor_create(struct pipe_context *context, const struct pipe_vid
    pD3D12Proc->m_ProcessInputs.reserve(pD3D12Proc->m_vpMaxInputStreams.MaxInputStreams);
    pD3D12Proc->m_InputBuffers.reserve(pD3D12Proc->m_vpMaxInputStreams.MaxInputStreams);
    pD3D12Proc->m_barrierTransitionsScratch.reserve(pD3D12Proc->m_vpMaxInputStreams.MaxInputStreams + 1); // +1 for output barrier
-   pD3D12Proc->m_inputFormatsScratch.reserve(pD3D12Proc->m_vpMaxInputStreams.MaxInputStreams);
+   pD3D12Proc->m_inputFormats.reserve(pD3D12Proc->m_vpMaxInputStreams.MaxInputStreams);
 
     debug_printf("[d3d12_video_processor] d3d12_video_create_processor - Created successfully!\n");
 
@@ -516,10 +525,9 @@ failed:
 
 bool
 d3d12_video_processor_check_caps_and_create_processor(struct d3d12_video_processor *pD3D12Proc,
-                                                        std::vector<DXGI_FORMAT> InputFormats,
-                                                        DXGI_COLOR_SPACE_TYPE InputColorSpace,
-                                                        DXGI_FORMAT OutputFormat,
-                                                        DXGI_COLOR_SPACE_TYPE OutputColorSpace)
+                                                        const std::vector<D3D12_VIDEO_FORMAT> &InputFormats,
+                                                        D3D12_VIDEO_FORMAT OutputFormat,
+                                                        UINT InputWidth, UINT InputHeight)
 {
     HRESULT hr = S_OK;
 
@@ -528,56 +536,21 @@ d3d12_video_processor_check_caps_and_create_processor(struct d3d12_video_process
     DXGI_RATIONAL FrameRate = { 30, 1 };
     DXGI_RATIONAL AspectRatio = { 1, 1 };
 
-    struct ResolStruct {
-        uint Width;
-        uint Height;
-    };
-
-    ResolStruct resolutionsList[] = {
-        { 8192, 8192 },   // 8k
-        { 8192, 4320 },   // 8k - alternative
-        { 7680, 4800 },   // 8k - alternative
-        { 7680, 4320 },   // 8k - alternative
-        { 4096, 2304 },   // 2160p (4K)
-        { 4096, 2160 },   // 2160p (4K) - alternative
-        { 2560, 1440 },   // 1440p
-        { 1920, 1200 },   // 1200p
-        { 1920, 1080 },   // 1080p
-        { 1280, 720 },    // 720p
-        { 800, 600 },
-    };
-
-    pD3D12Proc->m_SupportCaps = 
-    {
-        0, // NodeIndex
-        { resolutionsList[0].Width, resolutionsList[0].Height, { InputFormats[0], InputColorSpace } },
+    pD3D12Proc->m_SupportCaps = {
+        0,
+        {InputWidth, InputHeight, InputFormats.front()},
         FieldType,
         StereoFormat,
         FrameRate,
-        { OutputFormat, OutputColorSpace },
+        OutputFormat,
         StereoFormat,
         FrameRate,
     };
 
-    uint32_t idxResol = 0;
-    bool bSupportsAny = false;
-    while ((idxResol < ARRAY_SIZE(resolutionsList)) && !bSupportsAny) {
-        pD3D12Proc->m_SupportCaps.InputSample.Width = resolutionsList[idxResol].Width;
-        pD3D12Proc->m_SupportCaps.InputSample.Height = resolutionsList[idxResol].Height;
-        if (SUCCEEDED(pD3D12Proc->m_spD3D12VideoDevice->CheckFeatureSupport(D3D12_FEATURE_VIDEO_PROCESS_SUPPORT, &pD3D12Proc->m_SupportCaps, sizeof(pD3D12Proc->m_SupportCaps)))) {
-            bSupportsAny = ((pD3D12Proc->m_SupportCaps.SupportFlags & D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED) != 0);
-        }
-        idxResol++;
-    }
-
-    if ((pD3D12Proc->m_SupportCaps.SupportFlags & D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED) != D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED)
-    {
-        if((pD3D12Proc->m_SupportCaps.SupportFlags & D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED) != D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED) {
-        debug_printf("[d3d12_video_processor] d3d12_video_processor_check_caps_and_create_processor - D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED not returned by driver. "
-                            "failed with SupportFlags %x\n",
-                            pD3D12Proc->m_SupportCaps.SupportFlags);
-        }
-    }
+    auto &caps = pD3D12Proc->m_SupportCaps;
+    if (FAILED(pD3D12Proc->m_spD3D12VideoDevice->CheckFeatureSupport(D3D12_FEATURE_VIDEO_PROCESS_SUPPORT, &caps, sizeof(caps))) ||
+        !(caps.SupportFlags & D3D12_VIDEO_PROCESS_SUPPORT_FLAG_SUPPORTED))
+        return false;
 
     D3D12_VIDEO_PROCESS_FILTER_FLAGS enabledFilterFlags = D3D12_VIDEO_PROCESS_FILTER_FLAG_NONE;
 
@@ -587,12 +560,12 @@ d3d12_video_processor_check_caps_and_create_processor(struct d3d12_video_process
     );
 
     D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC inputStreamDesc = {
-        InputFormats[0],
-        InputColorSpace,
+        InputFormats[0].Format,
+        InputFormats[0].ColorSpace,
         AspectRatio,                            // SourceAspectRatio;
         AspectRatio,                            // DestinationAspectRatio;
         FrameRate,                              // FrameRate
-        pD3D12Proc->m_SupportCaps.ScaleSupport.OutputSizeRange, // SourceSizeRange
+        {InputWidth, InputHeight, InputWidth, InputHeight},
         pD3D12Proc->m_SupportCaps.ScaleSupport.OutputSizeRange, // DestinationSizeRange
         enableOrientation,
         enabledFilterFlags,
@@ -610,7 +583,7 @@ d3d12_video_processor_check_caps_and_create_processor(struct d3d12_video_process
     D3D12_VIDEO_PROCESS_OUTPUT_STREAM_DESC outputStreamDesc =
     {
         pD3D12Proc->m_SupportCaps.OutputFormat.Format,
-        OutputColorSpace,
+        OutputFormat.ColorSpace,
         D3D12_VIDEO_PROCESS_ALPHA_FILL_MODE_OPAQUE, // AlphaFillMode
         0u,                                         // AlphaFillModeSourceStreamIndex
         {0, 0, 0, 0},                               // BackgroundColor
@@ -656,7 +629,8 @@ d3d12_video_processor_check_caps_and_create_processor(struct d3d12_video_process
     pD3D12Proc->m_inputStreamDescs.clear();
     for (unsigned i = 0; i < InputFormats.size(); i++)
     {
-        inputStreamDesc.Format = InputFormats[i];
+        inputStreamDesc.Format = InputFormats[i].Format;
+        inputStreamDesc.ColorSpace = InputFormats[i].ColorSpace;
         pD3D12Proc->m_inputStreamDescs.push_back(inputStreamDesc);
         debug_printf("[d3d12_video_processor]\t Input Stream #%d Format: %d\n", i, inputStreamDesc.Format);
     }

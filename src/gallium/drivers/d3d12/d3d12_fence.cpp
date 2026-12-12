@@ -157,6 +157,11 @@ d3d12_fence_finish(struct d3d12_fence *fence, uint64_t timeout_ns)
    if (fence->signaled)
       return true;
 
+#ifdef HAVE_ASB_DRM
+   if (!fence->cmdqueue_fence)
+      return asb_drm_wait_sync_file(fence->event_fd, timeout_ns);
+#endif
+
    bool complete = fence->cmdqueue_fence->GetCompletedValue() >= fence->value;
    if (!complete && timeout_ns) {
       if (timeout_ns == OS_TIMEOUT_INFINITE || timeout_ns > MaxTimeoutInNs) {
@@ -202,9 +207,46 @@ d3d12_fence_wait_impl(struct d3d12_fence *fence, ID3D12CommandQueue *queue, uint
    queue->Wait(fence->cmdqueue_fence, value);
 }
 
+#ifdef HAVE_ASB_DRM
+void
+d3d12_create_fence_fd(struct pipe_context *pipe, struct pipe_fence_handle **out,
+                      int fd, enum pipe_fd_type type)
+{
+   fence_reference(pipe->screen, out, nullptr);
+   if (type != PIPE_FD_TYPE_NATIVE_SYNC || !sync_valid_fd(fd))
+      return;
+
+   struct d3d12_fence *fence = d3d12_create_fence_raw(nullptr, 0);
+   if (!fence)
+      return;
+   fence->event_fd = os_dupfd_cloexec(fd);
+   if (fence->event_fd < 0) {
+      destroy_fence(fence);
+      return;
+   }
+   *out = (struct pipe_fence_handle *)fence;
+}
+
+static int
+fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *pfence)
+{
+   struct d3d12_fence *fence = d3d12_fence(pfence);
+   struct d3d12_screen *screen = d3d12_screen(pscreen);
+   if (!fence->cmdqueue_fence)
+      return os_dupfd_cloexec(fence->event_fd);
+   if (fence->cmdqueue_fence != screen->fence)
+      return -1;
+   return asb_drm_export_fence(screen->asb_bridge, fence->value);
+}
+#endif
+
 void
 d3d12_screen_fence_init(struct pipe_screen *pscreen)
 {
    pscreen->fence_reference = fence_reference;
    pscreen->fence_finish = fence_finish;
+#ifdef HAVE_ASB_DRM
+   if (d3d12_screen(pscreen)->asb_bridge)
+      pscreen->fence_get_fd = fence_get_fd;
+#endif
 }

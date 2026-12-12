@@ -56,12 +56,33 @@ static void vlVaSortRefPicSet(vlVaContext *context, uint8_t *refs, uint8_t num_r
    util_qsort_r(refs, num_refs, sizeof(uint8_t), (void*)ref_cmp, &ctx);
 }
 
-void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *buf)
+VAStatus vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *buf)
 {
    VAPictureParameterBufferHEVC *hevc = buf->data;
    unsigned i;
 
-   assert(buf->size >= sizeof(VAPictureParameterBufferHEVC) && buf->num_elements == 1);
+   if (buf->size < sizeof(*hevc) || buf->num_elements != 1)
+      return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+   if (context->templat.profile == PIPE_VIDEO_PROFILE_HEVC_MAIN10_422 ||
+       context->templat.profile == PIPE_VIDEO_PROFILE_HEVC_MAIN_444 ||
+       context->templat.profile == PIPE_VIDEO_PROFILE_HEVC_MAIN10_444) {
+      const VAPictureParameterBufferHEVCExtension *ext = buf->data;
+      if (buf->size < offsetof(VAPictureParameterBufferHEVCExtension, scc) ||
+          ext->rext.range_extension_pic_fields.bits.reserved ||
+          ext->rext.chroma_qp_offset_list_len_minus1 >= ARRAY_SIZE(ext->rext.cb_qp_offset_list))
+         return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+      const VAPictureParameterBufferHEVCRext *rext = &ext->rext;
+      context->desc.h265.range_extension.flags = rext->range_extension_pic_fields.value;
+      context->desc.h265.range_extension.diff_cu_chroma_qp_offset_depth = rext->diff_cu_chroma_qp_offset_depth;
+      context->desc.h265.range_extension.chroma_qp_offset_list_len_minus1 = rext->chroma_qp_offset_list_len_minus1;
+      context->desc.h265.range_extension.log2_sao_offset_scale_luma = rext->log2_sao_offset_scale_luma;
+      context->desc.h265.range_extension.log2_sao_offset_scale_chroma = rext->log2_sao_offset_scale_chroma;
+      context->desc.h265.range_extension.log2_max_transform_skip_block_size_minus2 = rext->log2_max_transform_skip_block_size_minus2;
+      memcpy(context->desc.h265.range_extension.cb_qp_offset_list, rext->cb_qp_offset_list, sizeof(rext->cb_qp_offset_list));
+      memcpy(context->desc.h265.range_extension.cr_qp_offset_list, rext->cr_qp_offset_list, sizeof(rext->cr_qp_offset_list));
+   }
    context->desc.h265.pps->sps->chroma_format_idc = hevc->pic_fields.bits.chroma_format_idc;
    context->desc.h265.pps->sps->separate_colour_plane_flag =
       hevc->pic_fields.bits.separate_colour_plane_flag;
@@ -194,6 +215,11 @@ void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context,
       context->desc.h265.PicOrderCntVal[i] = hevc->ReferenceFrames[i].pic_order_cnt;
 
       vlVaGetReferenceFrame(drv, hevc->ReferenceFrames[i].picture_id, &context->desc.h265.ref[i]);
+      if (!context->desc.h265.ref[i] &&
+          (hevc->ReferenceFrames[i].flags & (VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE |
+                                             VA_PICTURE_HEVC_RPS_ST_CURR_AFTER |
+                                             VA_PICTURE_HEVC_RPS_LT_CURR)))
+         return VA_STATUS_ERROR_INVALID_SURFACE;
 
       if ((hevc->ReferenceFrames[i].flags & VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE) && (iBefore < 8)) {
          context->desc.h265.RefPicSetStCurrBefore[iBefore++] = i;
@@ -220,6 +246,7 @@ void vlVaHandlePictureParameterBufferHEVC(vlVaDriver *drv, vlVaContext *context,
    memset(context->desc.h265.slice_parameter.slice_data_flag, 0, sizeof(context->desc.h265.slice_parameter.slice_data_flag));
    memset(context->desc.h265.slice_parameter.slice_data_offset, 0, sizeof(context->desc.h265.slice_parameter.slice_data_offset));
    memset(context->desc.h265.slice_parameter.slice_data_size, 0, sizeof(context->desc.h265.slice_parameter.slice_data_size));
+   return VA_STATUS_SUCCESS;
 }
 
 void vlVaHandleIQMatrixBufferHEVC(vlVaContext *context, vlVaBuffer *buf)

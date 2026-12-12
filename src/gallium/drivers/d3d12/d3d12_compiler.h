@@ -119,6 +119,13 @@ struct d3d12_shader_key {
    unsigned tex_saturate_s : PIPE_MAX_SAMPLERS;
    unsigned tex_saturate_r : PIPE_MAX_SAMPLERS;
    unsigned tex_saturate_t : PIPE_MAX_SAMPLERS;
+#ifdef HAVE_ASB_DRM
+   uint32_t cropped_planes;
+   struct {
+      uint16_t visible;
+      uint16_t allocated;
+   } plane_height[PIPE_MAX_SAMPLERS];
+#endif
    union {
       struct {
          unsigned needs_format_emulation:1;

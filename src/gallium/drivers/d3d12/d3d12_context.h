@@ -189,6 +189,10 @@ struct d3d12_context {
    uint flags;
    bool queries_disabled;
    bool has_commands;
+#ifdef HAVE_ASB_DRM
+   int in_fence_fd;
+   bool in_fence_failed;
+#endif
 
 #ifdef __cplusplus
    ResourceStateManager *resource_state_manager;

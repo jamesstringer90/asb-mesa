@@ -77,6 +77,7 @@ struct d3d12_screen {
    bool owns_winsys;
    struct asb_drm_bridge *asb_bridge;
    uint32_t asb_sync_failed;
+   bool is_asb_metal;
    LUID adapter_luid;
    char driver_uuid[PIPE_UUID_SIZE];
    char device_uuid[PIPE_UUID_SIZE];
@@ -96,8 +97,12 @@ struct d3d12_screen {
 
    mtx_t pending_free_lock;
    struct list_head pending_free_list;
+#ifdef HAVE_ASB_DRM
+   struct d3d12_resource *last_imported_plane;
+#endif
 
    struct list_head residency_list;
+   int64_t last_residency_trim;
    ID3D12Fence *residency_fence;
    uint64_t residency_fence_value;
    unsigned num_evictions;

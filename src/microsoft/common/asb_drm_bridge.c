@@ -1,8 +1,9 @@
 #include "asb_drm_bridge.h"
 #include "asb_drm_uapi.h"
-#include "d3dkmthk.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
+#include "util/os_file.h"
+#include "util/os_time.h"
 
 #include <errno.h>
 #include <dirent.h>
@@ -21,7 +22,6 @@
 
 struct asb_drm_bridge {
     int fd;
-    int dxg_fd;
     int fence_fd;
     uint64_t adapter_luid;
     uint32_t device_handle;
@@ -59,7 +59,7 @@ bool asb_drm_query_adapter(int fd, uint64_t *adapter_luid,
     const uint32_t required = ASB_DRM_GPU_CAP_BUFFER_IMPORT |
                               ASB_DRM_GPU_CAP_NATIVE_HANDLES |
                               ASB_DRM_GPU_CAP_SYNC_FILE |
-                              ASB_DRM_GPU_CAP_PRESENT;
+                              ASB_DRM_GPU_CAP_RENDER_ADAPTER;
     struct drm_asb_gpu_query query = {0};
 
     if (fd < 0 || asb_drm_ioctl(fd, DRM_IOCTL_ASB_GPU_QUERY, &query) < 0 ||
@@ -80,6 +80,12 @@ uint32_t asb_drm_format(uint32_t capabilities, enum pipe_format format)
         return DRM_FORMAT_ARGB8888;
     if (format == PIPE_FORMAT_B8G8R8X8_UNORM)
         return DRM_FORMAT_XRGB8888;
+    if (capabilities & ASB_DRM_GPU_CAP_PLANAR_VIDEO) {
+        if (format == PIPE_FORMAT_NV12)
+            return DRM_FORMAT_NV12;
+        if (format == PIPE_FORMAT_P010)
+            return DRM_FORMAT_P010;
+    }
     if (!(capabilities & ASB_DRM_GPU_CAP_RGB_FORMATS))
         return 0;
 
@@ -235,16 +241,14 @@ struct asb_drm_bridge *asb_drm_bridge_create(int fd, uint64_t adapter_luid,
     if (!bridge)
         return NULL;
     bridge->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    bridge->dxg_fd = open("/dev/dxg", O_RDWR | O_CLOEXEC);
     bridge->fence_fd = fcntl(fence_fd, F_DUPFD_CLOEXEC, 0);
     bridge->adapter_luid = adapter_luid;
     bridge->capabilities = query.capabilities;
     bridge->max_width = query.max_width;
     bridge->max_height = query.max_height;
     atomic_init(&bridge->references, 1);
-    native.dxg_fd = bridge->dxg_fd;
     native.fd = bridge->fence_fd;
-    if (bridge->fd < 0 || bridge->dxg_fd < 0 || bridge->fence_fd < 0 ||
+    if (bridge->fd < 0 || bridge->fence_fd < 0 ||
         asb_drm_ioctl(bridge->fd, DRM_IOCTL_ASB_GPU_NATIVE, &native) < 0 ||
         native.adapter_luid != adapter_luid) {
         asb_drm_bridge_destroy(bridge);
@@ -262,8 +266,6 @@ void asb_drm_bridge_destroy(struct asb_drm_bridge *bridge)
         return;
     if (bridge->fence_fd >= 0)
         close(bridge->fence_fd);
-    if (bridge->dxg_fd >= 0)
-        close(bridge->dxg_fd);
     if (bridge->fd >= 0)
         close(bridge->fd);
     free(bridge);
@@ -326,6 +328,11 @@ int asb_drm_buffer_fd(struct asb_drm_buffer *buffer)
     return fcntl(buffer->fd, F_DUPFD_CLOEXEC, 0);
 }
 
+bool asb_drm_buffer_matches_fd(struct asb_drm_buffer *buffer, int fd)
+{
+    return buffer && os_same_file_description(buffer->fd, fd) == 0;
+}
+
 bool asb_drm_import_image(struct asb_drm_bridge *bridge, int fd,
                           struct asb_drm_image *image)
 {
@@ -356,10 +363,9 @@ int asb_drm_fence_sync_file(struct asb_drm_bridge *bridge, int fence_fd,
                             uint64_t value)
 {
     struct drm_asb_gpu_native native = {
-        .dxg_fd = bridge->dxg_fd,
         .fd = fence_fd,
     };
-    struct d3dkmt_createsyncfile sync = {.fence_value = value};
+    struct drm_asb_gpu_sync_file sync = {.value = value};
 
     if (fence_fd == bridge->fence_fd) {
         native.device_handle = bridge->device_handle;
@@ -371,11 +377,9 @@ int asb_drm_fence_sync_file(struct asb_drm_bridge *bridge, int fence_fd,
     }
     if (native.adapter_luid != bridge->adapter_luid)
         return -1;
-    sync.device.v = native.device_handle;
-    sync.monitored_fence.v = native.object_handle;
-    if (asb_drm_ioctl(bridge->dxg_fd, LX_DXCREATESYNCFILE, &sync) < 0)
-        return -1;
-    return (int)sync.sync_file_handle;
+    sync.device_handle = native.device_handle;
+    sync.fence_handle = native.object_handle;
+    return asb_drm_ioctl(bridge->fd, DRM_IOCTL_ASB_GPU_SYNC_FILE, &sync);
 }
 
 bool asb_drm_dma_buf_set_fence(int dma_buf_fd, int sync_fd, bool write)
@@ -387,31 +391,36 @@ bool asb_drm_dma_buf_set_fence(int dma_buf_fd, int sync_fd, bool write)
     return asb_drm_ioctl(dma_buf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &sync) == 0;
 }
 
+bool asb_drm_wait_sync_file(int fd, uint64_t timeout_ns)
+{
+    struct pollfd pending = {.fd = fd, .events = POLLIN};
+    const int64_t deadline = os_time_get_absolute_timeout(timeout_ns);
+    for (;;) {
+        struct timespec timeout;
+        if (deadline >= 0) {
+            int64_t remaining = deadline - os_time_get_nano();
+            if (remaining < 0) remaining = 0;
+            timeout.tv_sec = remaining / 1000000000;
+            timeout.tv_nsec = remaining % 1000000000;
+        }
+        int status = ppoll(&pending, 1, deadline < 0 ? NULL : &timeout, NULL);
+        if (status > 0)
+            return (pending.revents & (POLLIN | POLLERR | POLLNVAL)) == POLLIN;
+        if (!status || errno != EINTR || (deadline >= 0 && os_time_get_nano() >= deadline))
+            return false;
+    }
+}
+
 bool asb_drm_dma_buf_wait(int dma_buf_fd, bool write)
 {
     struct dma_buf_export_sync_file sync = {
         .flags = write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ,
         .fd = -1,
     };
-    struct timespec start, now;
-    bool result = false;
 
     if (asb_drm_ioctl(dma_buf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &sync) < 0)
         return false;
-    struct pollfd pending = {.fd = sync.fd, .events = POLLIN};
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (;;) {
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int remaining = 2000 - (int)((now.tv_sec - start.tv_sec) * 1000 +
-                                      (now.tv_nsec - start.tv_nsec) / 1000000);
-        if (remaining < 0) remaining = 0;
-        int status = poll(&pending, 1, remaining);
-        if (status > 0) {
-            result = (pending.revents & (POLLIN | POLLERR | POLLNVAL)) == POLLIN;
-            break;
-        }
-        if (!status || errno != EINTR || !remaining) break;
-    }
+    bool result = asb_drm_wait_sync_file(sync.fd, ASB_DRM_SUBMIT_TIMEOUT_NS);
     close(sync.fd);
     return result;
 }

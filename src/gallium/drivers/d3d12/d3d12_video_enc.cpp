@@ -1936,8 +1936,9 @@ bool d3d12_video_encoder_query_d3d12_driver_caps(struct d3d12_video_encoder *pD3
    capEncoderSupportData.ResolutionsListCount   = 1;
    capEncoderSupportData.pResolutionList        = &pD3D12Enc->m_currentEncodeConfig.m_currentResolution;
    capEncoderSupportData.CodecGopSequence       = d3d12_video_encoder_get_current_gop_desc(pD3D12Enc);
-   capEncoderSupportData.MaxReferenceFramesInDPB =
-      std::max(2u, d3d12_video_encoder_get_current_max_dpb_capacity(pD3D12Enc)) - 1u; // we only want the number of references (not the current pic slot too)
+   capEncoderSupportData.MaxReferenceFramesInDPB = capEncoderSupportData.Codec == D3D12_VIDEO_ENCODER_CODEC_H264
+      ? pD3D12Enc->m_currentEncodeConfig.m_encoderCodecSpecificSequenceStateDescH264.max_num_ref_frames
+      : std::max(2u, d3d12_video_encoder_get_current_max_dpb_capacity(pD3D12Enc)) - 1u;
    capEncoderSupportData.CodecConfiguration = d3d12_video_encoder_get_current_codec_config_desc(pD3D12Enc);
 
    // Set dirty regions input info to cap

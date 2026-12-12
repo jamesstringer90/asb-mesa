@@ -328,7 +328,8 @@ dzn_image_create(struct dzn_device *device,
        image->desc.Width <= UINT32_MAX / util_format_get_blocksize(pfmt)) {
       if (!image->asb_pitch)
          image->asb_pitch = util_format_get_stride(pfmt, image->vk.extent.width);
-      image->desc.Format = dzn_get_typeless_dxgi_format(image->desc.Format);
+      if (image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+         image->desc.Format = dzn_get_typeless_dxgi_format(image->desc.Format);
       if (!(image->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
          image->desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
    }

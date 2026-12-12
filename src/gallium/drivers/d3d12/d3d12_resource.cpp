@@ -44,6 +44,9 @@
 #ifdef HAVE_ASB_DRM
 #include <drm_fourcc.h>
 #include <unistd.h>
+extern "C" {
+#include "vl/vl_video_buffer.h"
+}
 #endif
 
 #ifndef _GAMING_XBOX
@@ -96,6 +99,20 @@ d3d12_resource_destroy(struct pipe_screen *pscreen,
    threaded_resource_deinit(presource);
    if (can_map_directly(presource))
       util_range_destroy(&resource->valid_buffer_range);
+#ifdef HAVE_ASB_DRM
+   if (resource->bo && resource->bo->asb_buffer && util_format_is_yuv(resource->overall_format)) {
+      struct d3d12_screen *screen = d3d12_screen(pscreen);
+      mtx_lock(&screen->pending_free_lock);
+      if (screen->last_imported_plane == resource)
+         screen->last_imported_plane = nullptr;
+      mtx_unlock(&screen->pending_free_lock);
+   }
+   if (resource->bo && resource->bo->asb_buffer && presource->next) {
+      struct d3d12_resource *next = d3d12_resource(presource->next);
+      if (next->first_plane == presource)
+         next->first_plane = presource->next;
+   }
+#endif
    if (resource->bo)
       d3d12_bo_unreference(resource->bo);
    if (resource->logicop_texture)
@@ -213,34 +230,47 @@ init_buffer(struct d3d12_screen *screen,
 static bool
 d3d12_asb_export_buffer(struct d3d12_screen *screen,
                         struct d3d12_resource *res,
-                        uint32_t imported_format = 0,
-                        uint32_t imported_pitch = 0)
+                        const struct asb_drm_image *imported = nullptr)
 {
    if (res->bo->asb_buffer)
       return true;
    struct pipe_resource *pres = &res->base.b;
-   uint32_t format = imported_format ? imported_format :
+   uint32_t format = imported ? imported->format :
       asb_drm_bridge_format(screen->asb_bridge, pres->format);
    if (!format || pres->last_level || pres->array_size != 1 ||
        pres->nr_samples > 1 ||
        pres->width0 > UINT32_MAX / util_format_get_blocksize(pres->format) ||
        (pres->target != PIPE_TEXTURE_2D && pres->target != PIPE_TEXTURE_RECT))
       return false;
-   HANDLE shared = nullptr;
-   if (FAILED(screen->dev->CreateSharedHandle(res->bo->res, nullptr,
-                                             GENERIC_ALL, nullptr, &shared)))
-      return false;
    struct asb_drm_image image = {};
-   image.fd = (int)(intptr_t)shared;
-   image.width = pres->width0;
-   image.height = pres->height0;
-   image.format = format;
-   image.pitch = imported_pitch ? imported_pitch :
-      util_format_get_stride(pres->format, pres->width0);
+   bool planar = format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010;
+   if (imported) {
+      image = *imported;
+   } else {
+      HANDLE shared = nullptr;
+      if (FAILED(screen->dev->CreateSharedHandle(res->bo->res, nullptr,
+                                                GENERIC_ALL, nullptr, &shared)))
+         return false;
+      image.fd = (int)(intptr_t)shared;
+      image.width = pres->width0;
+      image.height = pres->height0;
+      image.format = format;
+      image.pitch = util_format_get_stride(util_format_get_plane_format(pres->format, 0), pres->width0);
+      if (planar) {
+         const D3D12_RESOURCE_DESC desc = GetDesc(res->bo->res);
+         image.width = static_cast<uint32_t>(desc.Width);
+         image.height = desc.Height;
+         image.pitch = align(image.pitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+      }
+   }
    res->bo->asb_buffer = asb_drm_buffer_create(screen->asb_bridge, &image);
-   close(image.fd);
-   if (res->bo->asb_buffer)
+   if (!imported)
+      close(image.fd);
+   if (res->bo->asb_buffer) {
       res->bo->asb_pitch = image.pitch;
+      res->bo->asb_height = image.height;
+      res->bo->asb_explicit_modifier = planar;
+   }
    return res->bo->asb_buffer != nullptr;
 }
 #endif
@@ -255,8 +285,13 @@ init_texture(struct d3d12_screen *screen,
    ID3D12Resource *d3d12_res;
    bool asb_shared = false;
 #ifdef HAVE_ASB_DRM
-   asb_shared = screen->asb_bridge &&
-      (templ->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET));
+   const bool share_required = templ->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET);
+   const unsigned private_bind = PIPE_BIND_PROTECTED | PIPE_BIND_VIDEO_DECODE_DPB | PIPE_BIND_VIDEO_ENCODE_DPB;
+   const bool share_video = !heap && templ->target == PIPE_TEXTURE_2D && templ->array_size == 1 &&
+      (templ->bind & PIPE_BIND_CUSTOM) && !(templ->bind & private_bind) &&
+      (templ->format == PIPE_FORMAT_NV12 || templ->format == PIPE_FORMAT_P010) &&
+      asb_drm_bridge_format(screen->asb_bridge, templ->format);
+   asb_shared = screen->asb_bridge && (share_required || share_video);
    if (asb_shared) {
       if (heap || !asb_drm_bridge_format(screen->asb_bridge, templ->format) || templ->last_level ||
           templ->array_size != 1 || templ->nr_samples > 1 ||
@@ -344,7 +379,10 @@ init_texture(struct d3d12_screen *screen,
    const DXGI_FORMAT *format_cast_list = NULL;
    uint32_t num_castable_formats = 0;
 
-   if (screen->opts12.RelaxedFormatCastingSupported) {
+   if (asb_shared && !(templ->bind & PIPE_BIND_SHADER_IMAGE)) {
+      format_cast_list = nullptr;
+      num_castable_formats = 0;
+   } else if (screen->opts12.RelaxedFormatCastingSupported) {
       /* All formats that fall into a cast set need to be castable and accessible as a shader image. */
       format_cast_list = d3d12_get_format_cast_list(templ->format, &num_castable_formats);
       if (format_cast_list != nullptr && !util_format_is_compressed(templ->format) &&
@@ -511,9 +549,12 @@ init_texture(struct d3d12_screen *screen,
    }
 #ifdef HAVE_ASB_DRM
    if (asb_shared && !d3d12_asb_export_buffer(screen, res)) {
-      d3d12_bo_unreference(res->bo);
-      res->bo = nullptr;
-      return false;
+      if (share_required) {
+         d3d12_bo_unreference(res->bo);
+         res->bo = nullptr;
+         return false;
+      }
+      res->base.b.bind &= ~PIPE_BIND_SHARED;
    }
 #endif
 
@@ -661,12 +702,51 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
 #ifdef HAVE_ASB_DRM
    struct asb_drm_image asb_image = {};
    asb_image.fd = -1;
+   struct winsys_handle asb_plane_handle;
+   bool asb_planar = false;
    if (screen->asb_bridge && handle->type == WINSYS_HANDLE_TYPE_FD) {
-      if (handle->offset || handle->plane ||
-          (handle->modifier != DRM_FORMAT_MOD_INVALID &&
-           handle->modifier != ASB_DRM_FORMAT_MOD_D3D12) ||
-          (templ && templ->next) ||
-          !asb_drm_import_image(screen->asb_bridge, handle->handle, &asb_image)) {
+      bool valid = (handle->modifier == DRM_FORMAT_MOD_INVALID ||
+                    handle->modifier == ASB_DRM_FORMAT_MOD_D3D12) &&
+         asb_drm_import_image(screen->asb_bridge, handle->handle, &asb_image);
+      if (valid && (asb_image.format == DRM_FORMAT_NV12 || asb_image.format == DRM_FORMAT_P010)) {
+         const enum pipe_format format = asb_image.format == DRM_FORMAT_NV12 ? PIPE_FORMAT_NV12 : PIPE_FORMAT_P010;
+         const uint64_t chroma_offset = (uint64_t)asb_image.pitch * asb_image.height;
+         const unsigned plane = handle->offset == chroma_offset ? 1 : 0;
+         enum pipe_format plane_formats[VL_NUM_COMPONENTS];
+         vl_get_video_buffer_formats(pscreen, format, plane_formats);
+         valid = templ && templ->height0 && handle->stride == asb_image.pitch &&
+            (handle->offset == 0 || handle->offset == chroma_offset) &&
+            templ->format == plane_formats[plane] &&
+            (templ->height0 == (asb_image.height >> plane) ||
+             (handle->format == format && (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
+              !(usage & PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE))) &&
+            ((handle->format == format && handle->plane == plane) ||
+             (handle->format == plane_formats[plane] && handle->plane == 0)) &&
+            (!templ->next || (!plane && res->bo &&
+               d3d12_resource(templ->next)->plane_slice == 1 &&
+               templ->next->height0 == templ->height0 / 2 &&
+               asb_drm_buffer_matches_fd(res->bo->asb_buffer, handle->handle)));
+         if (valid && !res->bo) {
+            mtx_lock(&screen->pending_free_lock);
+            struct d3d12_resource *other = screen->last_imported_plane;
+            if (other && other->plane_slice != plane &&
+                asb_drm_buffer_matches_fd(other->bo->asb_buffer, handle->handle)) {
+               res->bo = other->bo;
+               d3d12_bo_reference(res->bo);
+            }
+            mtx_unlock(&screen->pending_free_lock);
+         }
+         asb_planar = true;
+         asb_plane_handle = *handle;
+         asb_plane_handle.format = format;
+         asb_plane_handle.plane = plane;
+         handle = &asb_plane_handle;
+      } else if (valid) {
+         valid = !handle->offset && !handle->plane && !(templ && templ->next);
+      }
+      if (!valid) {
+         if (asb_image.fd >= 0)
+            close(asb_image.fd);
          if (res->bo)
             d3d12_bo_unreference(res->bo);
          FREE(res);
@@ -736,11 +816,6 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
       screen->dev->OpenSharedHandle(d3d_handle, IID_PPV_ARGS(&d3d12_res));
    }
 
-#ifdef HAVE_ASB_DRM
-   if (asb_image.fd >= 0)
-      close(asb_image.fd);
-#endif
-
 #ifdef _WIN32
    if (d3d_handle_to_close) {
       CloseHandle(d3d_handle_to_close);
@@ -784,7 +859,7 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
           incoming_res_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
           incoming_res_desc.MipLevels != 1 || incoming_res_desc.DepthOrArraySize != 1 ||
           incoming_res_desc.SampleDesc.Count != 1 ||
-          asb_image.pitch < util_format_get_stride(requested, asb_image.width))
+          asb_image.pitch < util_format_get_stride(util_format_get_plane_format(requested, 0), asb_image.width))
          goto invalid;
    }
 #endif
@@ -807,6 +882,12 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
       debug_printf("d3d12: Importing resource too large\n");
       goto invalid;
    }
+#ifdef HAVE_ASB_DRM
+   if (asb_planar && templ->height0 < footprint->Height) {
+      footprint->Height = templ->height0;
+      incoming_res_desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+   }
+#endif
    res->base.b.width0 = static_cast<uint32_t>(incoming_res_desc.Width);
    res->base.b.height0 = static_cast<uint16_t>(incoming_res_desc.Height);
    res->base.b.depth0 = 1;
@@ -948,11 +1029,22 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
    if (!res->bo)
       goto invalid;
 #ifdef HAVE_ASB_DRM
-   if (asb_image.fd >= 0 &&
-       !d3d12_asb_export_buffer(screen, res, asb_image.format, asb_image.pitch))
-      goto invalid;
-   if (asb_image.fd >= 0 && handle->modifier == ASB_DRM_FORMAT_MOD_D3D12)
-      res->bo->asb_explicit_modifier = true;
+   if (asb_image.fd >= 0) {
+      if (!d3d12_asb_export_buffer(screen, res, &asb_image))
+         goto invalid;
+      close(asb_image.fd);
+      if (!asb_planar && handle->modifier == ASB_DRM_FORMAT_MOD_D3D12)
+         res->bo->asb_explicit_modifier = true;
+   }
+   if (asb_planar) {
+      res->base.b.width0 = footprint->Width;
+      res->base.b.height0 = static_cast<uint16_t>(footprint->Height);
+      if (res->base.b.next)
+         d3d12_resource(res->base.b.next)->first_plane = &res->base.b;
+      mtx_lock(&screen->pending_free_lock);
+      screen->last_imported_plane = res;
+      mtx_unlock(&screen->pending_free_lock);
+   }
 #endif
    init_valid_range(res);
 
@@ -962,6 +1054,10 @@ d3d12_resource_from_handle(struct pipe_screen *pscreen,
    return &res->base.b;
 
 invalid:
+#ifdef HAVE_ASB_DRM
+   if (asb_image.fd >= 0)
+      close(asb_image.fd);
+#endif
    if (res->bo)
       d3d12_bo_unreference(res->bo);
    else if (d3d12_res)
@@ -983,7 +1079,10 @@ d3d12_resource_get_handle(struct pipe_screen *pscreen,
 #ifdef HAVE_ASB_DRM
    if (screen->asb_bridge &&
        (handle->type == WINSYS_HANDLE_TYPE_KMS || handle->type == WINSYS_HANDLE_TYPE_FD)) {
-      if (!res->bo || !res->bo->asb_buffer || handle->plane || handle->layer)
+      unsigned num_planes = util_format_get_num_planes(res->overall_format);
+      unsigned plane = res->plane_slice + handle->plane;
+      if (!res->bo || !res->bo->asb_buffer || plane >= num_planes || handle->layer ||
+          (handle->type == WINSYS_HANDLE_TYPE_KMS && num_planes > 1))
          return false;
       if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
          handle->handle = asb_drm_buffer_handle(res->bo->asb_buffer);
@@ -994,8 +1093,10 @@ d3d12_resource_get_handle(struct pipe_screen *pscreen,
          handle->handle = fd;
       }
       handle->stride = res->bo->asb_pitch;
-      handle->offset = 0;
-      handle->format = pres->format;
+      unsigned height = res->bo->asb_height;
+      handle->offset = plane * handle->stride * height;
+      handle->size = (uint64_t)handle->stride * (height + (num_planes > 1 ? height / 2 : 0));
+      handle->format = util_format_get_plane_format(res->overall_format, plane);
       handle->modifier = res->bo->asb_explicit_modifier ?
          ASB_DRM_FORMAT_MOD_D3D12 : DRM_FORMAT_MOD_INVALID;
       return true;
@@ -1141,6 +1242,17 @@ void d3d12_resource_get_planes_info(pipe_resource *pres,
 
 static constexpr unsigned d3d12_max_planes = 3;
 
+static bool d3d12_resource_map_all_planes(const struct d3d12_resource *res)
+{
+   if (!util_format_is_yuv(res->overall_format))
+      return false;
+#ifdef HAVE_ASB_DRM
+   if (res->bo->asb_buffer)
+      return res->first_plane->next != nullptr;
+#endif
+   return true;
+}
+
 /**
  * Get stride and offset for the given pipe resource without the need to get
  * a winsys_handle.
@@ -1159,20 +1271,22 @@ d3d12_resource_get_param(struct pipe_screen *pscreen,
    struct d3d12_resource* res = d3d12_resource(pres);
 #ifdef HAVE_ASB_DRM
    if (res->bo && res->bo->asb_buffer) {
-      if (plane || layer || level)
+      unsigned num_planes = util_format_get_num_planes(res->overall_format);
+      plane += res->plane_slice;
+      if (plane >= num_planes || layer || level)
          return false;
       switch (param) {
       case PIPE_RESOURCE_PARAM_NPLANES:
-         *value = 1;
+         *value = pres->next ? num_planes : 1;
          return true;
       case PIPE_RESOURCE_PARAM_STRIDE:
          *value = res->bo->asb_pitch;
          return true;
       case PIPE_RESOURCE_PARAM_OFFSET:
-         *value = 0;
+         *value = (uint64_t)plane * res->bo->asb_pitch * res->bo->asb_height;
          return true;
       case PIPE_RESOURCE_PARAM_LAYER_STRIDE:
-         *value = (uint64_t)res->bo->asb_pitch * pres->height0;
+         *value = (uint64_t)res->bo->asb_pitch * (res->bo->asb_height >> plane);
          return true;
       case PIPE_RESOURCE_PARAM_DISJOINT_PLANES:
          *value = false;
@@ -1354,9 +1468,16 @@ d3d12_resource_from_memobj(struct pipe_screen *pscreen,
 static bool
 d3d12_asb_modifier_format(struct pipe_screen *pscreen, enum pipe_format format)
 {
-   return asb_drm_bridge_format(d3d12_screen(pscreen)->asb_bridge, format) &&
-          pscreen->is_format_supported(pscreen, format, PIPE_TEXTURE_2D,
-                                       0, 0, PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED);
+   if (!asb_drm_bridge_format(d3d12_screen(pscreen)->asb_bridge, format))
+      return false;
+   enum pipe_format planes[VL_NUM_COMPONENTS];
+   vl_get_video_buffer_formats(pscreen, format, planes);
+   for (unsigned plane = 0; plane < util_format_get_num_planes(format); ++plane) {
+      if (!pscreen->is_format_supported(pscreen, planes[plane], PIPE_TEXTURE_2D,
+                                        0, 0, PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED))
+         return false;
+   }
+   return true;
 }
 
 static struct pipe_resource *
@@ -1421,7 +1542,8 @@ static unsigned int
 d3d12_get_dmabuf_modifier_planes(struct pipe_screen *pscreen,
                                  uint64_t modifier, enum pipe_format format)
 {
-   return d3d12_is_dmabuf_modifier_supported(pscreen, modifier, format, nullptr) ? 1 : 0;
+   return d3d12_is_dmabuf_modifier_supported(pscreen, modifier, format, nullptr) ?
+      util_format_get_num_planes(format) : 0;
 }
 #endif
 
@@ -2121,7 +2243,7 @@ d3d12_transfer_map(struct pipe_context *pctx,
       } else {
          ptr = nullptr;
       }
-   } else if(util_format_is_yuv(res->overall_format)) {
+   } else if (d3d12_resource_map_all_planes(res)) {
 
       /* Get planes information*/
 
@@ -2278,7 +2400,7 @@ d3d12_transfer_unmap(struct pipe_context *pctx,
          write_zs_surface(pctx, res, trans);
       free(trans->data);
    } else if (trans->staging_res) {
-      if(util_format_is_yuv(res->overall_format)) {
+      if (d3d12_resource_map_all_planes(res)) {
 
          /* Get planes information*/
          unsigned num_planes = util_format_get_num_planes(res->overall_format);
