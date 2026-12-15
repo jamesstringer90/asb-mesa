@@ -79,7 +79,8 @@ d3d12_debug_describe_bo(char *buf, struct d3d12_bo *ptr)
 }
 
 struct d3d12_bo *
-d3d12_bo_wrap_res(struct d3d12_screen *screen, ID3D12Resource *res, enum d3d12_residency_status residency)
+d3d12_bo_wrap_res(struct d3d12_screen *screen, ID3D12Resource *res, enum d3d12_residency_status residency,
+                  ID3D12Heap *residency_heap)
 {
    struct d3d12_bo *bo;
 
@@ -96,6 +97,9 @@ d3d12_bo_wrap_res(struct d3d12_screen *screen, ID3D12Resource *res, enum d3d12_r
    pipe_reference_init(&bo->reference, 1);
    bo->screen = screen;
    bo->res = res;
+   bo->residency_heap = residency_heap;
+   if (residency_heap)
+      residency_heap->AddRef();
    bo->unique_id = p_atomic_inc_return(&screen->resource_id_generator);
    if (!supports_simultaneous_access)
       d3d12_resource_state_init(&bo->global_state, total_subresources, false);
@@ -213,6 +217,8 @@ d3d12_bo_unreference(struct d3d12_bo *bo)
 #endif
       if (bo->res)
          bo->res->Release();
+      if (bo->residency_heap)
+         bo->residency_heap->Release();
 
       uint64_t mask = bo->local_context_state_mask;
       while (mask) {

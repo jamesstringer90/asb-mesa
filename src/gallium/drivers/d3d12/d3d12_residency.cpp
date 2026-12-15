@@ -32,6 +32,14 @@
 
 static constexpr unsigned residency_batch_size = 128;
 
+static ID3D12Pageable *
+get_pageable(struct d3d12_bo *bo)
+{
+   if (bo->residency_heap)
+      return bo->residency_heap;
+   return bo->res;
+}
+
 static void
 log_eviction_info(struct d3d12_screen *screen, struct d3d12_bo *bo)
 {
@@ -57,7 +65,7 @@ evict_aged_allocations(struct d3d12_screen *screen, uint64_t completed_fence, in
 
       assert(bo->residency_status == d3d12_resident);
 
-      to_evict[num_pending_evictions++] = bo->res;
+      to_evict[num_pending_evictions++] = get_pageable(bo);
       log_eviction_info(screen, bo);
       bo->residency_status = d3d12_evicted;
       list_del(&bo->residency_list_entry);
@@ -90,7 +98,7 @@ evict_to_fence_or_budget(struct d3d12_screen *screen, uint64_t target_fence, uin
 
       assert(bo->residency_status == d3d12_resident);
 
-      to_evict[num_pending_evictions++] = bo->res;
+      to_evict[num_pending_evictions++] = get_pageable(bo);
       log_eviction_info(screen, bo);
       bo->residency_status = d3d12_evicted;
       list_del(&bo->residency_list_entry);
@@ -223,7 +231,7 @@ d3d12_process_batch_residency(struct d3d12_screen *screen, struct d3d12_batch *b
                break;
 
             batch_memory_size += bo->estimated_size;
-            to_make_resident[batch_count++] = bo->res;
+            to_make_resident[batch_count++] = get_pageable(bo);
             if (batch_count == residency_batch_size)
                break;
          }
@@ -289,7 +297,7 @@ evict_periodic_trim_allocations(struct d3d12_screen *screen)
       /* If the BO has not been used for at least one full periodic trim cycle, it is eligible for eviction */
       if (bo->last_used_periodic_notification_index < (screen->periodic_trim_notification_index - 1))
       {
-         to_evict[num_pending_evictions++] = bo->res;
+         to_evict[num_pending_evictions++] = get_pageable(bo);
          log_eviction_info(screen, bo);
          bo->residency_status = d3d12_evicted;
          list_del(&bo->residency_list_entry);
@@ -444,7 +452,7 @@ d3d12_promote_to_permanent_residency(
 
          if (needs_make_resident) {
             assert(num_to_make_resident < residency_batch_size);
-            pageables_to_make_resident[num_to_make_resident++] = base_bo->res;
+            pageables_to_make_resident[num_to_make_resident++] = get_pageable(base_bo);
             if (num_to_make_resident == residency_batch_size) {
                flush_batch(screen, pageables_to_make_resident, num_to_make_resident, pResidencyFence, pResidencyFenceValue);
                num_to_make_resident = 0;

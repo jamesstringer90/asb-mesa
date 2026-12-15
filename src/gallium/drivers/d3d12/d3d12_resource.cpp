@@ -414,6 +414,35 @@ init_texture(struct d3d12_screen *screen,
    if (!asb_shared && (templ->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_LINEAR)))
       desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
+   ID3D12Heap *residency_heap = nullptr;
+#ifdef HAVE_ASB_DRM
+   ComPtr<ID3D12Heap> stencil_heap;
+   if (!heap && !asb_shared && screen->asb_bridge &&
+       screen->vendor_id == 0x8086 && screen->device_id == 0x7d67 &&
+       (templ->bind & PIPE_BIND_DEPTH_STENCIL) && util_format_has_stencil(util_format_description(templ->format))) {
+      const auto info = GetResourceAllocationInfo(screen->dev, 0, 1, &desc);
+      if (info.SizeInBytes == UINT64_MAX)
+         return false;
+
+      D3D12_HEAP_DESC hd = {};
+      hd.SizeInBytes = info.SizeInBytes;
+      hd.Alignment = info.Alignment;
+      hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+      hd.Properties.CreationNodeMask = hd.Properties.VisibleNodeMask = 1;
+      hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+      if (screen->support_create_not_resident)
+         hd.Flags |= D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT;
+
+      HRESULT hr;
+      do {
+         hr = screen->dev->CreateHeap(&hd, IID_PPV_ARGS(&stencil_heap));
+      } while (hr == E_OUTOFMEMORY && d3d12_screen_reclaim_one(screen));
+      if (FAILED(hr))
+         return false;
+      residency_heap = heap = stencil_heap.Get();
+   }
+#endif
+
    HRESULT hres = E_FAIL;
    enum d3d12_residency_status init_residency;
    do {
@@ -541,7 +570,9 @@ init_texture(struct d3d12_screen *screen,
       }
    }
 
-   res->bo = d3d12_bo_wrap_res(screen, d3d12_res, init_residency);
+   if (residency_heap)
+      init_residency = screen->support_create_not_resident ? d3d12_evicted : d3d12_resident;
+   res->bo = d3d12_bo_wrap_res(screen, d3d12_res, init_residency, residency_heap);
 
    if (!res->bo) {
       d3d12_res->Release();
